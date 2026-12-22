@@ -1,5 +1,5 @@
-use crate::{config::Config, protocol::Backend};
-use eframe::egui::{self, Color32, RichText, Ui};
+use crate::{config::Config, protocol::Backend, theme};
+use eframe::egui::{self, Button, Color32, Label, RichText, Ui};
 
 #[derive(Default)]
 pub struct Assistant {
@@ -22,7 +22,7 @@ struct Turn {
 impl Turn {
     fn show(&self, ui: &mut Ui) {
         ui.label(RichText::new(&self.question).strong());
-        ui.small(&self.profile);
+        ui.label(RichText::new(&self.profile).small().color(theme::ACCENT));
         if !self.reply.is_empty() {
             ui.add_space(6.);
             ui.add(egui::Label::new(&self.reply).wrap().selectable(true));
@@ -81,7 +81,12 @@ impl Assistant {
         let mut action = None;
         let busy = self.current.is_some();
         ui.horizontal(|ui| {
-            ui.heading("Assistant");
+            ui.heading(
+                RichText::new("AI ASSISTANT")
+                    .size(15.)
+                    .strong()
+                    .extra_letter_spacing(1.),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if settings_button(ui).clicked() {
                     action = Some(Action::Settings);
@@ -91,60 +96,78 @@ impl Assistant {
                 }
             });
         });
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("active-profile")
-                .selected_text(&config.active)
-                .width((ui.available_width() - 75.).clamp(110., 220.))
-                .show_ui(ui, |ui| {
-                    for p in &config.profiles {
-                        ui.selectable_value(&mut config.active, p.name.clone(), &p.name);
-                    }
-                });
-            let profile = config.profiles.iter().find(|p| p.name == config.active)?;
-            let (badge, color) = match &profile.backend {
-                Backend::Cli(_) => ("CLI", Color32::from_rgb(203, 160, 255)),
-                Backend::GenAi(p) if p.is_local => ("Local", Color32::from_rgb(129, 219, 164)),
-                Backend::GenAi(_) => ("Cloud", Color32::from_rgb(255, 180, 103)),
+        ui.add_space(5.);
+        egui::ComboBox::from_id_salt("active-profile")
+            .selected_text(RichText::new(&config.active).color(theme::ACCENT))
+            .width(ui.available_width())
+            .truncate()
+            .show_ui(ui, |ui| {
+                for p in &config.profiles {
+                    ui.selectable_value(&mut config.active, p.name.clone(), &p.name);
+                }
+            });
+        if let Some(profile) = config.profiles.iter().find(|p| p.name == config.active) {
+            let detail = match &profile.backend {
+                Backend::Cli(cli) => &cli.command,
+                Backend::GenAi(g) => &g.model,
             };
-            egui::Frame::new()
-                .fill(color.gamma_multiply(0.16))
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .corner_radius(8)
-                .show(ui, |ui| {
-                    ui.label(RichText::new(badge).color(color).small().strong())
-                });
-            Some(())
-        });
+            ui.add(
+                Label::new(
+                    RichText::new(detail)
+                        .small()
+                        .family(egui::FontFamily::Monospace)
+                        .color(theme::MUTED),
+                )
+                .truncate(),
+            );
+        }
         ui.separator();
 
         egui::Panel::bottom("composer")
-            .resizable(false)
+            .default_size(112.)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::CHROME)
+                    .stroke((1., theme::BORDER))
+                    .corner_radius(8)
+                    .inner_margin(8),
+            )
             .show(ui, |ui| {
-                ui.add_space(5.);
-                let edit = ui.add(
-                    egui::TextEdit::multiline(&mut self.prompt)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Ask about the terminal…"),
-                );
-                let submit = edit.has_focus()
+                let edit = egui::ScrollArea::vertical()
+                    .id_salt("prompt")
+                    .max_height(ui.text_style_height(&egui::TextStyle::Body) * 3. + 8.)
+                    .min_scrolled_height(0.)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.prompt)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .margin(4)
+                                .hint_text("Ask AI about this session…"),
+                        )
+                    })
+                    .inner;
+                let submit = ui.is_enabled()
+                    && edit.has_focus()
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
                 ui.horizontal(|ui| {
-                    let ready = !busy && !self.prompt.trim().is_empty();
-                    if (ready && submit)
-                        || ui.add_enabled(ready, egui::Button::new("Send")).clicked()
-                    {
-                        action = Some(Action::Ask);
-                    }
-                    if busy {
-                        ui.spinner();
-                        if ui
-                            .add_enabled(!self.canceling, egui::Button::new("Cancel"))
-                            .clicked()
-                        {
-                            action = Some(Action::Cancel);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ready = !busy && !self.prompt.trim().is_empty();
+                        let send = action_button("Send").fill(theme::ACCENT_FILL);
+                        if ui.add_enabled(ready, send).clicked() || (ready && submit) {
+                            action = Some(Action::Ask);
                         }
-                    }
+                        if busy {
+                            ui.spinner();
+                            if ui
+                                .add_enabled(!self.canceling, action_button("Cancel"))
+                                .clicked()
+                            {
+                                action = Some(Action::Cancel);
+                            }
+                        }
+                    })
                 });
             });
 
@@ -160,12 +183,15 @@ impl Assistant {
                         && let Some(command) = &turn.command
                     {
                         ui.horizontal(|ui| {
-                            if ui.button("Run").clicked_by(egui::PointerButton::Primary) {
+                            if ui
+                                .add(action_button("Run"))
+                                .clicked_by(egui::PointerButton::Primary)
+                            {
                                 action = Some(Action::Run);
                             }
                             let can_insert = !command.contains('\n') || bracketed;
                             if ui
-                                .add_enabled(can_insert, egui::Button::new("Insert"))
+                                .add_enabled(can_insert, action_button("Insert"))
                                 .on_disabled_hover_text(
                                     "Enable bracketed paste to insert multiple lines for editing",
                                 )
@@ -182,6 +208,10 @@ impl Assistant {
             });
         action
     }
+}
+
+fn action_button(label: &str) -> Button<'_> {
+    Button::new(label).min_size(egui::vec2(52., 24.))
 }
 
 // Paint the gear so its appearance is independent of installed symbol fonts.

@@ -47,6 +47,7 @@ Open the gear in the assistant and click **Test connection** to try a short chat
 
 ## Using the terminal
 
+- Open an independent shell tab with **+** or **Ctrl+Shift+T**. Click **×** to close a tab or press **Ctrl+Shift+W** to close the active one. **Ctrl+PageDown** and **Ctrl+PageUp** cycle forward and backward. Closing the last tab opens a fresh shell.
 - Scroll the wheel over the terminal to review up to 2,000 lines of output. **Shift+PageUp** and **Shift+PageDown** move one screen at a time. Typing or pasting returns to the live screen. Full-screen programs such as vim keep their own scrolling controls.
 - Drag across cells to select text. **Ctrl+Shift+C** or **Ctrl+C** copies the selection. With the selection cleared, **Ctrl+C** interrupts the foreground program. Click the terminal to clear the selection.
 - Paste with **Ctrl+Shift+V**. On Linux, finishing a drag puts the selected text on the PRIMARY selection. Middle-click in the terminal to paste PRIMARY. On macOS, **Cmd+C** and **Cmd+V** also copy and paste.

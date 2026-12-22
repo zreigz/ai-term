@@ -1,20 +1,20 @@
 use crate::ai;
 use crate::config::Config;
-use crate::protocol::{AiCommand, AiEvent, AiRequest};
-use crate::pty::Session;
+use crate::protocol::{AiCommand, AiEvent, AiRequest, Backend};
+use crate::pty;
+use crate::tabs::Tabs;
+use crate::theme;
 use crate::ui::{
     assistant::{self, Assistant},
     settings::{self, Settings},
-    terminal::{self, TerminalView},
+    terminal,
 };
 use crossbeam_channel::{Receiver, Sender};
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, Align, Button, Frame, Label, Layout, Margin, RichText, Ui};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 
 pub struct App {
-    session: Session,
-    terminal: TerminalView,
-    status: String,
+    tabs: Tabs,
     ai: UnboundedSender<AiCommand>,
     events: Receiver<AiEvent>,
     assistant: Assistant,
@@ -27,7 +27,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(session: Session, runtime: Handle, ctx: egui::Context) -> Self {
+    pub fn new(runtime: Handle, ctx: egui::Context) -> Self {
+        let tabs = Tabs::new(pty::start(ctx.clone()));
         let (ai, events) = ai::start(&runtime, ctx.clone());
         let (saves, requests) = crossbeam_channel::unbounded::<Config>();
         let (results, configs) = crossbeam_channel::unbounded();
@@ -42,9 +43,7 @@ impl App {
             }
         });
         Self {
-            session,
-            terminal: TerminalView::default(),
-            status: "Starting shell…".into(),
+            tabs,
             ai,
             events,
             assistant: Assistant::default(),
@@ -79,7 +78,7 @@ impl App {
                 let request = AiRequest {
                     profile: profile.clone(),
                     prompt: self.assistant.prompt.trim().into(),
-                    terminal_context: self.session.terminal.contents_live(),
+                    terminal_context: self.tabs.active().session.terminal.contents_live(),
                     // No shell integration reports whether the user has changed directory.
                     cwd: None,
                 };
@@ -93,7 +92,8 @@ impl App {
             }
             Action::Run | Action::Insert => {
                 if let Some(command) = self.assistant.latest_command() {
-                    let bracketed = self.session.terminal.input_modes().bracketed_paste;
+                    let tab = self.tabs.active_mut();
+                    let bracketed = tab.session.terminal.input_modes().bracketed_paste;
                     if matches!(action, Action::Insert) && !bracketed && command.contains('\n') {
                         return;
                     }
@@ -101,10 +101,10 @@ impl App {
                     if matches!(action, Action::Run) {
                         bytes.push(b'\r');
                     }
-                    if self.terminal.send_input(&self.session, bytes).is_err() {
+                    if tab.terminal.send_input(&tab.session, bytes).is_err() {
                         self.assistant.notice = Some("Shell is disconnected".into());
                     }
-                    self.terminal.focus_next = true;
+                    tab.terminal.focus_next = true;
                 }
             }
         }
@@ -165,12 +165,175 @@ impl App {
             s.message = result.unwrap_or_else(|e| e);
         }
     }
+
+    fn tab_strip(&mut self, ui: &mut Ui) {
+        let mut select = None;
+        let mut close = None;
+        if ui
+            .add(Button::new(RichText::new("+").size(17.)).min_size(egui::vec2(26., 26.)))
+            .on_hover_text("New shell tab (Ctrl+Shift+T)")
+            .clicked()
+        {
+            self.tabs.open(pty::start(ui.ctx().clone()));
+        }
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            for (index, tab) in self.tabs.entries.iter().enumerate() {
+                let active = index == self.tabs.active_index;
+                let fill = if active {
+                    theme::ACCENT_FILL
+                } else {
+                    theme::SURFACE
+                };
+                let ink = if active { theme::TEXT } else { theme::MUTED };
+                let buttons = ui.push_id(&tab.label, |ui| {
+                    Frame::new()
+                        .fill(fill)
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(5, 2))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.;
+                            let name = Button::new(RichText::new(&tab.label).color(ink))
+                                .selected(active)
+                                .frame_when_inactive(false);
+                            if ui.add(name).clicked() {
+                                select = Some(index);
+                            }
+                            let cross = Button::new(RichText::new("×").color(ink))
+                                .frame_when_inactive(false);
+                            if ui
+                                .add(cross)
+                                .on_hover_text(format!("Close {}", tab.label))
+                                .clicked()
+                            {
+                                close = Some(index);
+                            }
+                        });
+                });
+                if active && tab.terminal.focus_next {
+                    buttons.response.scroll_to_me(None);
+                }
+            }
+        });
+        if let Some(index) = select {
+            self.tabs.select(index);
+            ui.ctx().request_repaint();
+        }
+        if let Some(index) = close {
+            self.tabs.close(index, || pty::start(ui.ctx().clone()));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(profile) = self
+                .config
+                .profiles
+                .iter()
+                .find(|p| p.name == self.config.active)
+            {
+                let badge = match &profile.backend {
+                    Backend::Cli(_) => "CLI",
+                    Backend::GenAi(g) if g.is_local => "Local",
+                    Backend::GenAi(_) => "Cloud",
+                };
+                Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke((1., theme::BORDER))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() / 3.);
+                        ui.label(RichText::new(badge).small().strong().color(theme::ACCENT));
+                        ui.separator();
+                        ui.add(Label::new(RichText::new(&profile.name).strong()).truncate());
+                    });
+            }
+            if self.settings.is_some() {
+                ui.disable();
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                self.tab_strip(ui)
+            });
+        });
+    }
+
+    fn status_bar(&self, ui: &mut Ui) {
+        let tab = self.tabs.active();
+        let (rows, cols) = tab.terminal.size;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.scope(|ui| {
+                ui.set_max_width(ui.available_width() / 3.);
+                ui.add(
+                    Label::new(
+                        RichText::new(&self.config.active)
+                            .small()
+                            .color(theme::ACCENT),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.separator();
+            ui.label(
+                RichText::new(format!("{cols}×{rows}"))
+                    .small()
+                    .family(egui::FontFamily::Monospace)
+                    .color(theme::MUTED),
+            )
+            .on_hover_text("Columns × rows");
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(RichText::new(&tab.status).small()).truncate());
+            });
+        });
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum TabShortcut {
+    Open,
+    Close,
+    Next,
+    Previous,
+}
+
+fn take_tab_shortcuts(events: &mut Vec<egui::Event>) -> Vec<TabShortcut> {
+    use egui::{Event, Key};
+    let mut shortcuts = Vec::new();
+    events.retain(|event| {
+        let Event::Key {
+            key,
+            modifiers,
+            pressed: true,
+            repeat,
+            ..
+        } = event
+        else {
+            return true;
+        };
+        if !modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+            return true;
+        }
+        let shortcut = match (key, modifiers.shift) {
+            (Key::T, true) => TabShortcut::Open,
+            (Key::W, true) => TabShortcut::Close,
+            (Key::PageDown, false) => TabShortcut::Next,
+            (Key::PageUp, false) => TabShortcut::Previous,
+            _ => return true,
+        };
+        if !repeat {
+            shortcuts.push(shortcut);
+        }
+        false
+    });
+    shortcuts
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        while let Ok(status) = self.session.status.try_recv() {
-            self.status = status;
+        for tab in &mut self.tabs.entries {
+            while let Ok(status) = tab.session.status.try_recv() {
+                tab.status = status;
+            }
         }
         while let Ok(result) = self.configs.try_recv() {
             self.loading = false;
@@ -200,6 +363,19 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        if self.settings.is_none() {
+            for shortcut in ui.input_mut(|i| take_tab_shortcuts(&mut i.events)) {
+                egui::Popup::close_all(ui.ctx());
+                match shortcut {
+                    TabShortcut::Open => self.tabs.open(pty::start(ui.ctx().clone())),
+                    TabShortcut::Close => self
+                        .tabs
+                        .close(self.tabs.active_index, || pty::start(ui.ctx().clone())),
+                    TabShortcut::Next => self.tabs.next(),
+                    TabShortcut::Previous => self.tabs.previous(),
+                }
+            }
+        }
         if self.settings.is_none()
             && !self.loading
             && ui.input_mut(|i| {
@@ -214,28 +390,39 @@ impl eframe::App for App {
             self.config.active = profiles[(index + 1) % profiles.len()].name.clone();
         }
         let modal = self.settings.is_some();
+        egui::Panel::top("top-bar")
+            .exact_size(46.)
+            .frame(
+                Frame::new()
+                    .fill(theme::CHROME)
+                    .inner_margin(Margin::symmetric(12, 4)),
+            )
+            .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status")
-            .resizable(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.small(&self.status);
-                    ui.separator();
-                    ui.small(format!(
-                        "{}×{} (cols × rows)",
-                        self.terminal.size.1, self.terminal.size.0
-                    ));
-                });
-            });
+            .exact_size(24.)
+            .frame(
+                Frame::new()
+                    .fill(theme::CHROME)
+                    .inner_margin(Margin::symmetric(12, 3)),
+            )
+            .show(ui, |ui| self.status_bar(ui));
         egui::Panel::right("assistant")
             .resizable(true)
             .default_size(335.)
             .min_size(250.)
             .max_size((ui.available_width() - 200.).max(250.))
+            .frame(Frame::new().fill(theme::PANEL).inner_margin(12))
             .show(ui, |ui| {
                 if modal || self.loading {
                     ui.disable();
                 }
-                let bracketed = self.session.terminal.input_modes().bracketed_paste;
+                let bracketed = self
+                    .tabs
+                    .active()
+                    .session
+                    .terminal
+                    .input_modes()
+                    .bracketed_paste;
                 if let Some(action) = self.assistant.show(ui, &mut self.config, bracketed) {
                     self.assistant_action(action);
                 }
@@ -250,12 +437,56 @@ impl eframe::App for App {
                 if self.settings.is_some() {
                     ui.disable();
                 }
-                self.terminal.show(ui, &self.session);
+                let tab = self.tabs.active_mut();
+                ui.push_id(&tab.label, |ui| tab.terminal.show(ui, &tab.session));
             });
         if let Some(s) = &mut self.settings
             && let Some(action) = s.show(ui.ctx(), self.diagnostic_busy)
         {
             self.settings_action(action);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+
+    #[test]
+    fn tab_shortcuts_are_consumed_in_order_and_leave_shell_keys_alone() {
+        let press = |key, modifiers, repeat| Event::Key {
+            key,
+            modifiers,
+            physical_key: None,
+            pressed: true,
+            repeat,
+        };
+        let ctrl = Modifiers::CTRL;
+        let ctrl_shift = ctrl | Modifiers::SHIFT;
+        let shell_keys = [
+            press(Key::T, ctrl, false),
+            press(Key::W, ctrl, false),
+            press(Key::PageDown, Modifiers::NONE, false),
+            press(Key::PageUp, Modifiers::SHIFT, false),
+        ];
+        let mut events = shell_keys.to_vec();
+        events.extend([
+            press(Key::T, ctrl_shift, false),
+            press(Key::PageUp, ctrl, false),
+            press(Key::W, ctrl_shift, false),
+            press(Key::W, ctrl_shift, true),
+            press(Key::PageDown, ctrl, false),
+        ]);
+        assert_eq!(
+            take_tab_shortcuts(&mut events),
+            [
+                TabShortcut::Open,
+                TabShortcut::Previous,
+                TabShortcut::Close,
+                TabShortcut::Next
+            ]
+        );
+        assert_eq!(events, shell_keys);
     }
 }
