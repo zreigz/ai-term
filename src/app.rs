@@ -31,7 +31,7 @@ pub struct App {
 
 impl App {
     pub fn new(runtime: Handle, ctx: egui::Context) -> Self {
-        let tabs = Tabs::new(pty::start(ctx.clone()));
+        let tabs = Tabs::new(pty::start(ctx.clone(), None));
         let (ai, events) = ai::start(&runtime, ctx.clone());
         let (saves, requests) = crossbeam_channel::unbounded::<Config>();
         let (results, configs) = crossbeam_channel::unbounded();
@@ -108,12 +108,12 @@ impl App {
                 else {
                     return;
                 };
+                let session = &self.tabs.active().session;
                 let request = AiRequest {
                     profile: profile.clone(),
                     prompt: question.into(),
-                    terminal_context: self.tabs.active().session.terminal.contents_live(),
-                    // No shell integration reports whether the user has changed directory.
-                    cwd: None,
+                    terminal_context: session.terminal.contents_live(),
+                    cwd: session.cwd.clone(),
                 };
                 self.assistant
                     .start(kind, request.prompt.clone(), profile.name.clone());
@@ -257,6 +257,11 @@ impl App {
         }
     }
 
+    fn open_tab(&mut self, ctx: &egui::Context) {
+        self.tabs
+            .open(self.tabs.active().session.start_tab(ctx.clone()));
+    }
+
     fn tab_strip(&mut self, ui: &mut Ui) {
         let mut select = None;
         let mut close = None;
@@ -312,7 +317,7 @@ impl App {
                 .on_hover_text("New shell tab (Ctrl+Shift+T)")
                 .clicked()
             {
-                self.tabs.open(pty::start(ui.ctx().clone()));
+                self.open_tab(ui.ctx());
             }
         });
         if let Some(index) = select {
@@ -320,7 +325,8 @@ impl App {
             ui.ctx().request_repaint();
         }
         if let Some(index) = close {
-            self.tabs.close(index, || pty::start(ui.ctx().clone()));
+            self.tabs
+                .close(index, || pty::start(ui.ctx().clone(), None));
             ui.ctx().request_repaint();
         }
     }
@@ -485,10 +491,10 @@ impl eframe::App for App {
             for shortcut in ui.input_mut(|i| take_shortcuts(&mut i.events)) {
                 egui::Popup::close_all(ui.ctx());
                 match shortcut {
-                    Shortcut::Open => self.tabs.open(pty::start(ui.ctx().clone())),
-                    Shortcut::Close => self
-                        .tabs
-                        .close(self.tabs.active_index, || pty::start(ui.ctx().clone())),
+                    Shortcut::Open => self.open_tab(ui.ctx()),
+                    Shortcut::Close => self.tabs.close(self.tabs.active_index, || {
+                        pty::start(ui.ctx().clone(), None)
+                    }),
                     Shortcut::Next => self.tabs.next(),
                     Shortcut::Previous => self.tabs.previous(),
                     Shortcut::FocusComposer => {
@@ -631,6 +637,7 @@ mod tests {
             input,
             crossbeam_channel::never(),
         ));
+        app.tabs.active_mut().session.cwd = Some("/work tree".into());
         let mut profile = app.config.profiles[0].clone();
         profile.name = "selected".into();
         app.config.active = profile.name.clone();
@@ -649,6 +656,7 @@ mod tests {
         };
         assert_eq!(request.prompt, SUGGEST_QUESTION);
         assert_eq!(request.profile, profile);
+        assert_eq!(request.cwd.as_deref(), Some("/work tree"));
         assert_eq!(request.terminal_context, terminal.contents_live());
         assert!(!request.terminal_context.contains("old"));
         assert!(!app.error_text_offer());
@@ -661,6 +669,13 @@ mod tests {
         assert_eq!(card.command, "pwd");
         assert_eq!(card.kind, TurnKind::Suggest);
         assert!(chat.try_recv().is_err());
+        app.tabs.select(0);
+        app.assistant.prompt = "Where am I?".into();
+        app.assistant_action(Action::Ask);
+        let AiCommand::Prompt(request) = chat.try_recv().unwrap() else {
+            panic!("expected a prompt")
+        };
+        assert_eq!(request.cwd, None);
         assert!(shell.is_empty() && active_shell.is_empty());
     }
 
