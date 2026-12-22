@@ -49,3 +49,17 @@ Set `command` to an executable on `PATH` or to its full path. Each entry in `arg
 - `strip_ansi = true` removes ANSI escapes from stdout. The default is `false`.
 
 **Test connection** runs the configured executable with just `--version`. A CLI that needs credentials should obtain them from its environment. Keep secrets out of `command` and `args`.
+
+### Codex preset
+
+With the Codex CLI installed and configured, click **Add Codex** in profile settings. **Test connection** checks that `codex --version` succeeds. Click **Save** to store and activate the preset. **Add Codex** is disabled when a profile already has that name.
+
+```toml
+[[profiles]]
+name = "codex"
+kind = "cli"
+command = "codex"
+args = ["exec", "--skip-git-repo-check", "--ephemeral", "--color", "never", "--sandbox", "read-only", "-"]
+input_mode = "stdin"
+strip_ansi = true
+```

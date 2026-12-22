@@ -90,6 +90,40 @@ impl Settings {
                                 self.message.clear();
                             }
                         });
+                        let has_codex = self
+                            .draft
+                            .profiles
+                            .iter()
+                            .any(|p| p.name.eq_ignore_ascii_case("codex"));
+                        if ui
+                            .add_enabled(!has_codex, egui::Button::new("Add Codex"))
+                            .clicked()
+                        {
+                            self.selected = self.draft.profiles.len();
+                            self.draft.profiles.push(ProviderProfile {
+                                name: "codex".into(),
+                                backend: Backend::Cli(Cli {
+                                    command: "codex".into(),
+                                    args: [
+                                        "exec",
+                                        "--skip-git-repo-check",
+                                        "--ephemeral",
+                                        "--color",
+                                        "never",
+                                        "--sandbox",
+                                        "read-only",
+                                        "-",
+                                    ]
+                                    .into_iter()
+                                    .map(String::from)
+                                    .collect(),
+                                    input_mode: InputMode::Stdin,
+                                    strip_ansi: true,
+                                }),
+                            });
+                            self.models.clear();
+                            self.message.clear();
+                        }
                     });
                     ui.add_space(6.);
                     ui.vertical(|ui| {
@@ -143,7 +177,7 @@ impl Settings {
                 ui.spinner();
             }
             if !self.message.is_empty() {
-                ui.label(&self.message);
+                ui.add(egui::Label::new(&self.message).wrap());
             }
         });
         if open { action } else { Some(Action::Close) }

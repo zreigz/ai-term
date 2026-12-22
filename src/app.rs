@@ -1,6 +1,6 @@
 use crate::ai;
 use crate::config::Config;
-use crate::protocol::{AiCommand, AiEvent, AiRequest, PtyInput};
+use crate::protocol::{AiCommand, AiEvent, AiRequest};
 use crate::pty::Session;
 use crate::ui::{
     assistant::{self, Assistant},
@@ -57,13 +57,10 @@ impl App {
         }
     }
 
-    fn send_ai(&mut self, command: AiCommand) -> bool {
-        if self.ai.send(command).is_ok() {
-            return true;
+    fn send_chat(&mut self, command: AiCommand) {
+        if self.ai.send(command).is_err() {
+            self.assistant.finish(Some("AI worker stopped".into()));
         }
-        self.assistant.error = Some("AI worker stopped".into());
-        self.assistant.busy = false;
-        false
     }
 
     fn assistant_action(&mut self, action: assistant::Action) {
@@ -82,27 +79,30 @@ impl App {
                 let request = AiRequest {
                     profile: profile.clone(),
                     prompt: self.assistant.prompt.trim().into(),
-                    terminal_context: self.session.terminal.contents(),
+                    terminal_context: self.session.terminal.contents_live(),
                     // No shell integration reports whether the user has changed directory.
                     cwd: None,
                 };
-                self.assistant = Assistant {
-                    question: request.prompt.clone(),
-                    source: profile.name.clone(),
-                    busy: true,
-                    ..Default::default()
-                };
-                self.send_ai(AiCommand::Prompt(request));
+                self.assistant
+                    .start(request.prompt.clone(), profile.name.clone());
+                self.send_chat(AiCommand::Prompt(request));
             }
-            Action::Cancel => self.assistant.canceling = self.send_ai(AiCommand::Cancel),
+            Action::Cancel => {
+                self.assistant.canceling = true;
+                self.send_chat(AiCommand::Cancel);
+            }
             Action::Run | Action::Insert => {
-                if let Some(command) = &self.assistant.command {
-                    let mut bytes = terminal::paste(command, self.terminal.bracketed_paste);
+                if let Some(command) = self.assistant.latest_command() {
+                    let bracketed = self.session.terminal.input_modes().bracketed_paste;
+                    if matches!(action, Action::Insert) && !bracketed && command.contains('\n') {
+                        return;
+                    }
+                    let mut bytes = terminal::paste(command, bracketed);
                     if matches!(action, Action::Run) {
                         bytes.push(b'\r');
                     }
-                    if self.session.input.try_send(PtyInput::Bytes(bytes)).is_err() {
-                        self.assistant.error = Some("Shell is disconnected".into());
+                    if self.terminal.send_input(&self.session, bytes).is_err() {
+                        self.assistant.notice = Some("Shell is disconnected".into());
                     }
                     self.terminal.focus_next = true;
                 }
@@ -125,7 +125,7 @@ impl App {
                 }
             }
             Action::Diagnostic(cmd) => {
-                self.diagnostic_busy = self.send_ai(cmd);
+                self.diagnostic_busy = self.ai.send(cmd).is_ok();
                 if let Some(s) = &mut self.settings {
                     s.waiting = self.diagnostic_busy;
                     s.message = if s.waiting {
@@ -141,21 +141,9 @@ impl App {
 
     fn handle_event(&mut self, event: AiEvent) {
         match event {
-            AiEvent::Token(text) => self.assistant.reply.push_str(&text),
-            AiEvent::Done => {
-                self.assistant.busy = false;
-                if self.assistant.canceling {
-                    self.assistant.error = Some("Canceled".into());
-                } else {
-                    self.assistant.command = assistant::first_command(&self.assistant.reply);
-                }
-                self.assistant.canceling = false;
-            }
-            AiEvent::Error(error) => {
-                self.assistant.busy = false;
-                self.assistant.canceling = false;
-                self.assistant.error = Some(error);
-            }
+            AiEvent::Token(text) => self.assistant.push_token(&text),
+            AiEvent::Done => self.assistant.finish(None),
+            AiEvent::Error(error) => self.assistant.finish(Some(error)),
             AiEvent::ConnectionResult(result) => self.diagnostic_result(result),
             AiEvent::OllamaModels(result) => {
                 let message = result.map(|names| {
@@ -196,7 +184,7 @@ impl eframe::App for App {
                         s.saving = false;
                         s.message = error;
                     } else {
-                        self.assistant.error = Some(format!("Config: {error}"));
+                        self.assistant.notice = Some(format!("Config: {error}"));
                     }
                 }
             }
@@ -233,7 +221,7 @@ impl eframe::App for App {
                     ui.small(&self.status);
                     ui.separator();
                     ui.small(format!(
-                        "{} × {}",
+                        "{}×{} (cols × rows)",
                         self.terminal.size.1, self.terminal.size.0
                     ));
                 });
@@ -247,10 +235,8 @@ impl eframe::App for App {
                 if modal || self.loading {
                     ui.disable();
                 }
-                if let Some(action) =
-                    self.assistant
-                        .show(ui, &mut self.config, self.terminal.bracketed_paste)
-                {
+                let bracketed = self.session.terminal.input_modes().bracketed_paste;
+                if let Some(action) = self.assistant.show(ui, &mut self.config, bracketed) {
                     self.assistant_action(action);
                 }
             });

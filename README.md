@@ -1,6 +1,6 @@
 # ai-term
 
-ai-term is a desktop terminal with an AI assistant beside your shell. Click the terminal to type, or ask the assistant about what you see. **Send** shares your question and the visible terminal screen with the selected provider. The shell works even when the provider is offline.
+ai-term is a desktop terminal with an AI assistant beside your shell. Click the terminal to type, or ask the assistant about shell output. **Send** shares your question and the live terminal screen with the selected provider, even while you are viewing scrollback. The shell works even when the provider is offline.
 
 ## Download and run
 
@@ -45,11 +45,18 @@ ollama pull qwen2.5-coder:7b
 
 Open the gear in the assistant and click **Test connection** to try a short chat request. **Refresh local models** lists the models installed in Ollama.
 
+## Using the terminal
+
+- Scroll the wheel over the terminal to review up to 2,000 lines of output. **Shift+PageUp** and **Shift+PageDown** move one screen at a time. Typing or pasting returns to the live screen. Full-screen programs such as vim keep their own scrolling controls.
+- Drag across cells to select text. **Ctrl+Shift+C** or **Ctrl+C** copies the selection. With the selection cleared, **Ctrl+C** interrupts the foreground program. Click the terminal to clear the selection.
+- Paste with **Ctrl+Shift+V**. On macOS, **Cmd+C** and **Cmd+V** also copy and paste.
+
 ## Using the assistant
 
-- Click **Send** to ask a question or **Cancel** to stop the response.
-- ai-term only sends a proposed command to your shell when you click **Insert** or **Run**. **Insert** pastes it for editing. **Run** sends it with Enter. Inserting a multiline command requires a shell with bracketed paste enabled.
+- Click **Send** to ask a question or **Cancel** to stop the response. Earlier turns, including partial replies and errors, stay in the panel for this session. **Clear** removes them when the assistant is idle.
+- The latest completed turn can offer a proposed command. **Insert** pastes it for editing. **Run** sends it with Enter. Commands reach your shell only when you choose one of these actions. Inserting a multiline command requires a shell with bracketed paste enabled.
 - Use the profile dropdown or **Ctrl+Shift+M** to switch profiles for the session. In the gear menu, **Save** writes all profiles and makes the selected profile the default for the next launch.
+- To use an installed Codex CLI, open the gear, click **Add Codex**, then **Save**. The preset runs an ephemeral Codex request with a read-only sandbox.
 
 **GenAI** profiles connect to Ollama, OpenAI, Anthropic, or Gemini. Supply API keys only through an environment variable and put its name in `api_key_env`. Set it before launching ai-term. Never store plaintext keys in the config. **CLI** profiles invoke a configured executable with literal arguments and stream its standard output into the assistant.
 
@@ -85,6 +92,8 @@ cargo run --release --locked
 ```
 
 The executable is in `target/release/`. If a Homebrew `pkg-config` on Linux cannot find the apt-installed xkbcommon, set `PKG_CONFIG=/usr/bin/pkg-config` in the build environment.
+
+On Linux and macOS, run `make` to build or refresh the release binary. Then run `sudo make install` to build and install it in `/usr/local/bin`, or `make install PREFIX="$HOME/.local"` to install it in `~/.local/bin`. To remove it, run `make uninstall` with the same prefix and permissions. For a staged install, set `DESTDIR`, for example `make install DESTDIR="$PWD/stage"`.
 
 ## Development
 

@@ -4,13 +4,37 @@ use eframe::egui::{self, Color32, RichText, Ui};
 #[derive(Default)]
 pub struct Assistant {
     pub prompt: String,
-    pub question: String,
-    pub source: String,
-    pub reply: String,
-    pub error: Option<String>,
-    pub busy: bool,
+    history: Vec<Turn>,
+    current: Option<Turn>,
     pub canceling: bool,
-    pub command: Option<String>,
+    pub notice: Option<String>,
+}
+
+#[derive(Default)]
+struct Turn {
+    question: String,
+    profile: String,
+    reply: String,
+    error: Option<String>,
+    command: Option<String>,
+}
+
+impl Turn {
+    fn show(&self, ui: &mut Ui) {
+        ui.label(RichText::new(&self.question).strong());
+        ui.small(&self.profile);
+        if !self.reply.is_empty() {
+            ui.add_space(6.);
+            ui.add(egui::Label::new(&self.reply).wrap().selectable(true));
+        }
+        if let Some(err) = &self.error {
+            ui.colored_label(Color32::from_rgb(255, 156, 142), err);
+        }
+        if let Some(command) = &self.command {
+            ui.label("Proposed command");
+            ui.monospace(command);
+        }
+    }
 }
 
 pub enum Action {
@@ -22,13 +46,48 @@ pub enum Action {
 }
 
 impl Assistant {
+    pub fn start(&mut self, question: String, profile: String) {
+        self.prompt.clear();
+        self.notice = None;
+        self.current = Some(Turn {
+            question,
+            profile,
+            ..Default::default()
+        });
+    }
+
+    pub fn push_token(&mut self, text: &str) {
+        if let Some(turn) = &mut self.current {
+            turn.reply.push_str(text);
+        }
+    }
+
+    pub fn finish(&mut self, error: Option<String>) {
+        if let Some(mut turn) = self.current.take() {
+            turn.error = error.or_else(|| self.canceling.then(|| "Canceled".into()));
+            if turn.error.is_none() {
+                turn.command = first_command(&turn.reply);
+            }
+            self.history.push(turn);
+        }
+        self.canceling = false;
+    }
+
+    pub fn latest_command(&self) -> Option<&str> {
+        self.history.last()?.command.as_deref()
+    }
+
     pub fn show(&mut self, ui: &mut Ui, config: &mut Config, bracketed: bool) -> Option<Action> {
         let mut action = None;
+        let busy = self.current.is_some();
         ui.horizontal(|ui| {
             ui.heading("Assistant");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if settings_button(ui).clicked() {
                     action = Some(Action::Settings);
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
+                    *self = Self::default();
                 }
             });
         });
@@ -71,13 +130,13 @@ impl Assistant {
                 let submit = edit.has_focus()
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
                 ui.horizontal(|ui| {
-                    let ready = !self.busy && !self.prompt.trim().is_empty();
+                    let ready = !busy && !self.prompt.trim().is_empty();
                     if (ready && submit)
                         || ui.add_enabled(ready, egui::Button::new("Send")).clicked()
                     {
                         action = Some(Action::Ask);
                     }
-                    if self.busy {
+                    if busy {
                         ui.spinner();
                         if ui
                             .add_enabled(!self.canceling, egui::Button::new("Cancel"))
@@ -89,28 +148,38 @@ impl Assistant {
                 });
             });
 
-        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-            if !self.question.is_empty() {
-                ui.label(RichText::new(&self.question).strong());
-                ui.small(&self.source);
-                ui.add_space(6.);
-            }
-            if !self.reply.is_empty() { ui.add(egui::Label::new(&self.reply).wrap().selectable(true)); }
-            if let Some(err) = &self.error {
-                ui.colored_label(Color32::from_rgb(255, 156, 142), err);
-            }
-            if let Some(command) = &self.command {
-                ui.separator();
-                ui.label("Proposed command");
-                ui.monospace(command);
-                ui.horizontal(|ui| {
-                    if ui.button("Run").clicked_by(egui::PointerButton::Primary) { action = Some(Action::Run); }
-                    if ui.add_enabled(!command.contains('\n') || bracketed, egui::Button::new("Insert"))
-                        .on_disabled_hover_text("This shell needs bracketed paste to insert multiple lines for editing")
-                        .clicked_by(egui::PointerButton::Primary) { action = Some(Action::Insert); }
-                });
-            }
-        });
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for (index, turn) in self.history.iter().chain(&self.current).enumerate() {
+                    if index > 0 {
+                        ui.separator();
+                    }
+                    turn.show(ui);
+                    if index + 1 == self.history.len()
+                        && let Some(command) = &turn.command
+                    {
+                        ui.horizontal(|ui| {
+                            if ui.button("Run").clicked_by(egui::PointerButton::Primary) {
+                                action = Some(Action::Run);
+                            }
+                            let can_insert = !command.contains('\n') || bracketed;
+                            if ui
+                                .add_enabled(can_insert, egui::Button::new("Insert"))
+                                .on_disabled_hover_text(
+                                    "Enable bracketed paste to insert multiple lines for editing",
+                                )
+                                .clicked_by(egui::PointerButton::Primary)
+                            {
+                                action = Some(Action::Insert);
+                            }
+                        });
+                    }
+                }
+                if let Some(notice) = &self.notice {
+                    ui.colored_label(Color32::from_rgb(255, 156, 142), notice);
+                }
+            });
         action
     }
 }
@@ -155,6 +224,32 @@ pub fn first_command(reply: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_turns_keep_their_own_answers_and_only_the_latest_offers_actions() {
+        let mut assistant = Assistant::default();
+        assistant.start("first".into(), "local".into());
+        assistant.push_token("```sh\npwd\n```");
+        assistant.finish(None);
+        assistant.start("second".into(), "codex".into());
+        assistant.push_token("partial");
+        assert_eq!(assistant.latest_command(), Some("pwd"));
+        assistant.canceling = true;
+        assistant.finish(None);
+        assert_eq!(assistant.latest_command(), None);
+        assistant.start("third".into(), "codex".into());
+        assistant.finish(Some("offline".into()));
+
+        assert_eq!(assistant.history.len(), 3);
+        assert_eq!(assistant.history[0].question, "first");
+        assert_eq!(assistant.history[0].profile, "local");
+        assert_eq!(assistant.history[0].command.as_deref(), Some("pwd"));
+        assert_eq!(assistant.history[1].reply, "partial");
+        assert_eq!(assistant.history[1].error.as_deref(), Some("Canceled"));
+        assert_eq!(assistant.history[2].error.as_deref(), Some("offline"));
+        assert!(assistant.current.is_none());
+    }
+
     #[test]
     fn extracts_only_the_first_complete_fenced_command() {
         let reply = "First:\n```sh\nprintf '%s' 'two words'\n```\nOr:\n```\npwd\n```";

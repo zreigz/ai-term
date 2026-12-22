@@ -1,7 +1,9 @@
 use crate::protocol::PtyInput;
 use crate::pty::Session;
-use crate::term::{Color, INITIAL_SIZE};
-use eframe::egui::{self, Align2, Color32, Event, FontId, Key, Rect, Sense, Ui, Vec2};
+use crate::term::{Color, INITIAL_SIZE, InputModes, Selection};
+use eframe::egui::{
+    self, Align2, Color32, Event, FontId, Key, PointerButton, Rect, Response, Sense, Ui, Vec2,
+};
 use std::num::NonZeroU16;
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(15, 18, 22);
@@ -10,7 +12,9 @@ const FOREGROUND: Color32 = Color32::from_rgb(219, 224, 229);
 pub struct TerminalView {
     pub size: (u16, u16),
     pub focus_next: bool,
-    pub bracketed_paste: bool,
+    selection: Option<Selection>,
+    wheel_remainder: f32,
+    alternate_screen: bool,
 }
 
 impl Default for TerminalView {
@@ -18,7 +22,9 @@ impl Default for TerminalView {
         Self {
             size: INITIAL_SIZE,
             focus_next: true,
-            bracketed_paste: false,
+            selection: None,
+            wheel_remainder: 0.,
+            alternate_screen: false,
         }
     }
 }
@@ -27,7 +33,7 @@ impl TerminalView {
     pub fn show(&mut self, ui: &mut Ui, session: &Session) {
         let font = FontId::monospace(15.0);
         let cell = ui.fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
-        let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click());
+        let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = response.rect;
         let dimension = |points: f32, unit: f32| {
             NonZeroU16::new((points / unit) as u16).unwrap_or(NonZeroU16::MIN)
@@ -36,14 +42,34 @@ impl TerminalView {
         let cols = dimension(rect.width(), cell.x);
         if self.size != (rows.get(), cols.get()) {
             self.size = (rows.get(), cols.get());
+            self.selection = None;
+            self.wheel_remainder = 0.;
             session.terminal.resize(rows, cols);
             let _ = session.input.try_send(PtyInput::Resize {
                 rows: rows.get(),
                 cols: cols.get(),
             });
         }
-        let grid = session.terminal.grid();
-        self.bracketed_paste = grid.bracketed_paste;
+        let modes = session.terminal.input_modes();
+        if self.alternate_screen != modes.alternate_screen {
+            self.alternate_screen = modes.alternate_screen;
+            self.selection = None;
+            self.wheel_remainder = 0.;
+        }
+        if ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx()) {
+            self.handle_pointer(ui, &response, cell, session);
+            if self.focus_next
+                || response.clicked()
+                || response.drag_started_by(PointerButton::Primary)
+            {
+                response.request_focus();
+                self.focus_next = false;
+            }
+            if response.has_focus() {
+                self.handle_keyboard(ui, &response, session, &modes);
+            }
+        }
+        let grid = session.terminal.grid(self.selection);
         let origin = rect.min;
         let pos = |row: u16, col: u16| origin + cell * Vec2::new(f32::from(col), f32::from(row));
         for c in grid.cells {
@@ -73,9 +99,17 @@ impl TerminalView {
                 painter.line_segment([r.left_bottom(), r.right_bottom()], (1.0, fg));
             }
         }
-        if ui.is_enabled() && (self.focus_next || response.clicked()) {
-            response.request_focus();
-            self.focus_next = false;
+        if let Some(((r1, c1), (r2, c2))) = grid.selection {
+            let highlight = Color32::from_rgba_unmultiplied(110, 165, 255, 96);
+            for row in r1..=r2 {
+                let left = if row == r1 { c1 } else { 0 };
+                let right = if row == r2 { c2 } else { cols.get() };
+                painter.rect_filled(
+                    Rect::from_min_max(pos(row, left), pos(row + 1, right)),
+                    0,
+                    highlight,
+                );
+            }
         }
         if let Some((r, c)) = grid.cursor {
             let cursor = Rect::from_min_size(pos(r, c.min(cols.get() - 1)), cell);
@@ -86,30 +120,116 @@ impl TerminalView {
             };
             painter.rect_stroke(cursor, 0, (1.0, color), egui::StrokeKind::Inside);
         }
-        if response.has_focus() && ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx()) {
-            ui.memory_mut(|m| {
-                m.set_focus_lock_filter(
-                    response.id,
-                    egui::EventFilter {
-                        tab: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        escape: true,
-                    },
-                )
+    }
+
+    fn handle_pointer(&mut self, ui: &Ui, response: &Response, cell: Vec2, session: &Session) {
+        let (rows, cols) = self.size;
+        let at = |pos: egui::Pos2| {
+            let delta = pos - response.rect.min;
+            (
+                ((delta.y / cell.y) as u16).min(rows - 1),
+                ((delta.x / cell.x) as u16).min(cols - 1),
+            )
+        };
+        let primary = PointerButton::Primary;
+        if response.clicked_by(primary) {
+            self.selection = None;
+        } else if response.drag_started_by(primary)
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        {
+            let anchor = at(origin);
+            self.selection = Some(Selection {
+                anchor,
+                head: anchor,
             });
-            ui.input_mut(|input| {
-                input.events.retain(|event| {
-                    if let Some(bytes) =
-                        encode(event, grid.application_cursor, grid.bracketed_paste)
-                    {
-                        let _ = session.input.try_send(PtyInput::Bytes(bytes));
-                        false
-                    } else {
-                        true
+        }
+        if (response.dragged_by(primary) || response.drag_stopped_by(primary))
+            && let (Some(s), Some(pos)) = (&mut self.selection, response.interact_pointer_pos())
+        {
+            s.head = at(pos);
+        }
+        if response.hovered() && !self.alternate_screen {
+            self.wheel_remainder += ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|event| {
+                        let Event::MouseWheel { unit, delta, .. } = event else {
+                            return None;
+                        };
+                        Some(match unit {
+                            egui::MouseWheelUnit::Point => delta.y / cell.y,
+                            egui::MouseWheelUnit::Line => delta.y,
+                            egui::MouseWheelUnit::Page => delta.y * f32::from(rows),
+                        })
+                    })
+                    .sum::<f32>()
+            });
+            let lines = self.wheel_remainder.trunc();
+            self.wheel_remainder -= lines;
+            if lines != 0. && session.terminal.scroll_by(lines as isize) {
+                self.selection = None;
+            }
+        }
+    }
+
+    pub fn send_input(
+        &mut self,
+        session: &Session,
+        bytes: Vec<u8>,
+    ) -> Result<(), crossbeam_channel::TrySendError<PtyInput>> {
+        session.terminal.set_scrollback(0);
+        self.selection = None;
+        self.wheel_remainder = 0.;
+        session.input.try_send(PtyInput::Bytes(bytes))
+    }
+
+    fn handle_keyboard(
+        &mut self,
+        ui: &Ui,
+        response: &Response,
+        session: &Session,
+        modes: &InputModes,
+    ) {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            )
+        });
+        let mut copied = None;
+        let mut request_paste = false;
+        ui.input_mut(|input| {
+            let has_paste = input.events.iter().any(|e| matches!(e, Event::Paste(_)));
+            input.events.retain(|event| {
+                match encode(event, modes, self.selection.is_some()) {
+                    Some(Input::Bytes(bytes)) => {
+                        let _ = self.send_input(session, bytes);
                     }
-                });
+                    Some(Input::Copy) => {
+                        copied = self.selection.map(|s| session.terminal.contents_between(s));
+                    }
+                    Some(Input::Paste) => request_paste = !has_paste,
+                    Some(Input::ScrollPages(pages)) => {
+                        if session.terminal.scroll_by(pages * self.size.0 as isize) {
+                            self.selection = None;
+                        }
+                    }
+                    None => return true,
+                }
+                false
             });
+        });
+        if let Some(text) = copied {
+            ui.ctx().copy_text(text);
+        }
+        if request_paste {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         }
     }
 }
@@ -122,10 +242,20 @@ pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
-fn encode(event: &Event, application_cursor: bool, bracketed: bool) -> Option<Vec<u8>> {
+enum Input {
+    Bytes(Vec<u8>),
+    Copy,
+    Paste,
+    ScrollPages(isize),
+}
+
+fn encode(event: &Event, modes: &InputModes, selected: bool) -> Option<Input> {
     let seq = match event {
-        Event::Text(s) | Event::Ime(egui::ImeEvent::Commit(s)) => return Some(s.as_bytes().into()),
-        Event::Paste(s) => return Some(paste(s, bracketed)),
+        Event::Text(s) | Event::Ime(egui::ImeEvent::Commit(s)) => {
+            return Some(Input::Bytes(s.as_bytes().into()));
+        }
+        Event::Paste(s) => return Some(Input::Bytes(paste(s, modes.bracketed_paste))),
+        Event::Copy if selected => return Some(Input::Copy),
         Event::Copy if !cfg!(target_os = "macos") => "\x03",
         Event::Cut if !cfg!(target_os = "macos") => "\x18",
         Event::Key {
@@ -134,10 +264,21 @@ fn encode(event: &Event, application_cursor: bool, bracketed: bool) -> Option<Ve
             modifiers,
             ..
         } => {
+            let clipboard_shortcut =
+                !modifiers.alt && ((modifiers.ctrl && modifiers.shift) || modifiers.mac_cmd);
+            match key {
+                Key::C if clipboard_shortcut || (selected && modifiers.ctrl && !modifiers.alt) => {
+                    return Some(Input::Copy);
+                }
+                Key::V if clipboard_shortcut => return Some(Input::Paste),
+                Key::PageUp if modifiers.shift => return Some(Input::ScrollPages(1)),
+                Key::PageDown if modifiers.shift => return Some(Input::ScrollPages(-1)),
+                _ => {}
+            }
             if modifiers.ctrl && !modifiers.alt && !modifiers.shift {
                 let name = key.name().as_bytes();
                 if let [b'A'..=b'Z'] = name {
-                    return Some(vec![name[0] - b'A' + 1]);
+                    return Some(Input::Bytes(vec![name[0] - b'A' + 1]));
                 }
             }
             match key {
@@ -145,13 +286,13 @@ fn encode(event: &Event, application_cursor: bool, bracketed: bool) -> Option<Ve
                 Key::Backspace => "\x7f",
                 Key::Tab => "\t",
                 Key::Escape => "\x1b",
-                Key::ArrowUp if application_cursor => "\x1bOA",
+                Key::ArrowUp if modes.application_cursor => "\x1bOA",
                 Key::ArrowUp => "\x1b[A",
-                Key::ArrowDown if application_cursor => "\x1bOB",
+                Key::ArrowDown if modes.application_cursor => "\x1bOB",
                 Key::ArrowDown => "\x1b[B",
-                Key::ArrowRight if application_cursor => "\x1bOC",
+                Key::ArrowRight if modes.application_cursor => "\x1bOC",
                 Key::ArrowRight => "\x1b[C",
-                Key::ArrowLeft if application_cursor => "\x1bOD",
+                Key::ArrowLeft if modes.application_cursor => "\x1bOD",
                 Key::ArrowLeft => "\x1b[D",
                 Key::Home => "\x1b[H",
                 Key::End => "\x1b[F",
@@ -163,7 +304,7 @@ fn encode(event: &Event, application_cursor: bool, bracketed: bool) -> Option<Ve
         }
         _ => return None,
     };
-    Some(seq.as_bytes().into())
+    Some(Input::Bytes(seq.as_bytes().into()))
 }
 
 fn resolve(color: Color, default: Color32) -> Color32 {
@@ -197,4 +338,47 @@ fn resolve(color: Color, default: Color32) -> Color32 {
         Color::Idx(i) => [8 + (i - 232) * 10; 3],
     };
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Modifiers;
+
+    #[test]
+    fn raw_clipboard_shortcuts_preserve_unselected_ctrl_c() {
+        let modes = InputModes {
+            application_cursor: false,
+            bracketed_paste: true,
+            alternate_screen: false,
+        };
+        let key = |key, modifiers, selected| {
+            encode(
+                &Event::Key {
+                    key,
+                    modifiers,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                },
+                &modes,
+                selected,
+            )
+        };
+        assert!(
+            matches!(key(Key::C, Modifiers::CTRL, false), Some(Input::Bytes(bytes)) if bytes == [3])
+        );
+        assert!(matches!(
+            key(Key::C, Modifiers::CTRL, true),
+            Some(Input::Copy)
+        ));
+        assert!(matches!(
+            encode(&Event::Copy, &modes, true),
+            Some(Input::Copy)
+        ));
+        for shortcut in [Modifiers::CTRL | Modifiers::SHIFT, Modifiers::MAC_CMD] {
+            assert!(matches!(key(Key::C, shortcut, true), Some(Input::Copy)));
+            assert!(matches!(key(Key::V, shortcut, false), Some(Input::Paste)));
+        }
+    }
 }
