@@ -98,7 +98,7 @@ cargo run --release --locked
 
 The executable is in `target/release/`. If a Homebrew `pkg-config` on Linux cannot find the apt-installed xkbcommon, set `PKG_CONFIG=/usr/bin/pkg-config` in the build environment.
 
-On Linux and macOS, run `make` to build or refresh the release binary. Run `make install` to build and install it in `~/.local/bin` and `make uninstall` to remove it. For a system-wide install, use an explicit prefix and elevated permissions, for example `sudo make install PREFIX=/usr/local`. To remove that installation, run `sudo make uninstall PREFIX=/usr/local`. For a staged install, set `DESTDIR`, for example `make install DESTDIR="$PWD/stage"`.
+On Linux and macOS, run `make` to build or refresh the release binary. Run `make install` to install the binary in `~/.local/bin` and its icon under `~/.local/share/icons`. On Linux, this also installs a desktop entry so the launcher and dock can show that icon. Run `make uninstall` to remove the installed files. For a system-wide install, use an explicit prefix and elevated permissions, for example `sudo make install PREFIX=/usr/local`. To remove that installation, run `sudo make uninstall PREFIX=/usr/local`. For a staged install, set `DESTDIR`, for example `make install DESTDIR="$PWD/stage"`.
 
 ## Development
 

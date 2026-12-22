@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=ai-term
+Comment=Local-first terminal with an AI assistant
+Exec=ai-term
+Icon=ai-term
+Terminal=false
+Type=Application
+Categories=System;TerminalEmulator;
+StartupWMClass=ai-term
