@@ -10,6 +10,7 @@ use crate::ui::{
 };
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{self, Align, Button, Frame, Label, Layout, Margin, RichText, Ui};
+use std::time::{Duration, Instant};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 
 const SUGGEST_QUESTION: &str = "What is the next useful step based on the live terminal screen? Give a short explanation and one shell command in a fenced code block.";
@@ -19,6 +20,8 @@ pub struct App {
     ai: UnboundedSender<AiCommand>,
     events: Receiver<AiEvent>,
     assistant: Assistant,
+    request_started: Option<Instant>,
+    last_request_duration: Option<Duration>,
     // Shortcuts apply only after the user has seen the card for this tab and turn.
     shown_suggestion: Option<(usize, usize)>,
     config: Config,
@@ -50,6 +53,8 @@ impl App {
             ai,
             events,
             assistant: Assistant::default(),
+            request_started: None,
+            last_request_duration: None,
             shown_suggestion: None,
             config: Config::default(),
             loading: true,
@@ -61,9 +66,19 @@ impl App {
     }
 
     fn send_chat(&mut self, command: AiCommand) {
+        let started = matches!(command, AiCommand::Prompt(_)).then(Instant::now);
         if self.ai.send(command).is_err() {
-            self.assistant.finish(Some("AI worker stopped".into()));
+            self.finish_request(Some("AI worker stopped".into()));
+        } else if let Some(started) = started {
+            self.request_started = Some(started);
         }
+    }
+
+    fn finish_request(&mut self, error: Option<String>) {
+        if let Some(started) = self.request_started.take() {
+            self.last_request_duration = Some(started.elapsed());
+        }
+        self.assistant.finish(error);
     }
 
     fn can_prompt(&self) -> bool {
@@ -233,8 +248,8 @@ impl App {
     fn handle_event(&mut self, event: AiEvent) {
         match event {
             AiEvent::Token(text) => self.assistant.push_token(&text),
-            AiEvent::Done => self.assistant.finish(None),
-            AiEvent::Error(error) => self.assistant.finish(Some(error)),
+            AiEvent::Done => self.finish_request(None),
+            AiEvent::Error(error) => self.finish_request(Some(error)),
             AiEvent::ConnectionResult(result) => self.diagnostic_result(result),
             AiEvent::OllamaModels(result) => {
                 let message = result.map(|names| {
@@ -361,6 +376,10 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_max_width(max_width);
                         ui.spacing_mut().item_spacing.x = 6.;
+                        if let Some(duration) = self.last_request_duration {
+                            ui.label(RichText::new(format_duration(duration)).size(12.))
+                                .on_hover_text("Last request duration");
+                        }
                         ui.add(Label::new(RichText::new(&badge).size(12.)).truncate());
                         let (rect, _) =
                             ui.allocate_exact_size(egui::Vec2::splat(7.), egui::Sense::hover());
@@ -396,6 +415,12 @@ impl App {
         if !session.status.ends_with(" • connected") {
             fields.push(session.status.clone());
         }
+        if let Some(duration) = self.last_request_duration {
+            fields.push(format!("Last request: {}", format_duration(duration)));
+        }
+        if let Some(cwd) = &session.cwd {
+            fields.push(format!("CWD: {cwd}"));
+        }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let status = ui.add(
                 Label::new(
@@ -409,6 +434,14 @@ impl App {
                 status.on_hover_text(format!("Shell PID {pid}"));
             }
         });
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    if duration.as_secs() == 0 {
+        format!("{}ms", duration.as_millis())
+    } else {
+        format!("{:.1}s", duration.as_secs_f64())
     }
 }
 
@@ -616,6 +649,8 @@ mod tests {
             ai,
             events: crossbeam_channel::never(),
             assistant: Assistant::default(),
+            request_started: None,
+            last_request_duration: None,
             shown_suggestion: None,
             config: Config::default(),
             loading: false,
@@ -625,6 +660,50 @@ mod tests {
             diagnostic_busy: false,
         };
         (app, shell, chat)
+    }
+
+    #[test]
+    fn request_duration_uses_milliseconds_or_tenths_of_a_second() {
+        assert_eq!(format_duration(Duration::from_millis(12)), "12ms");
+        assert_eq!(format_duration(Duration::from_millis(999)), "999ms");
+        assert_eq!(format_duration(Duration::from_secs(1)), "1.0s");
+        assert_eq!(format_duration(Duration::from_millis(2430)), "2.4s");
+    }
+
+    #[test]
+    fn request_duration_updates_only_when_a_sent_prompt_finishes() {
+        let (mut app, _shell, _chat) = test_app();
+        assert_eq!(app.last_request_duration, None);
+        app.assistant.prompt = "Where am I?".into();
+        app.assistant_action(Action::Ask);
+        let started = app.request_started.unwrap();
+        app.handle_event(AiEvent::Token("Here".into()));
+        assert_eq!(app.last_request_duration, None);
+        let minimum = started.elapsed();
+        app.handle_event(AiEvent::Done);
+        let first = app.last_request_duration.unwrap();
+        assert!((minimum..=started.elapsed()).contains(&first));
+        assert_eq!(app.request_started, None);
+
+        app.assistant_action(Action::Suggest);
+        let started = app.request_started.unwrap();
+        app.assistant_action(Action::Cancel);
+        assert_eq!(app.request_started, Some(started));
+        assert_eq!(app.last_request_duration, Some(first));
+        let minimum = started.elapsed();
+        app.handle_event(AiEvent::Error("Canceled".into()));
+        assert!((minimum..=started.elapsed()).contains(&app.last_request_duration.unwrap()));
+        assert_eq!(app.request_started, None);
+    }
+
+    #[test]
+    fn a_prompt_the_worker_never_received_has_no_duration() {
+        let (mut app, _shell, chat) = test_app();
+        drop(chat);
+        app.assistant_action(Action::Suggest);
+        assert!(app.assistant.is_idle());
+        assert_eq!(app.request_started, None);
+        assert_eq!(app.last_request_duration, None);
     }
 
     #[test]

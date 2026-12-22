@@ -50,8 +50,8 @@ Open the gear in the assistant and click **Test connection** to try a short chat
 ## Using the terminal
 
 - Open an independent shell tab with **+** or **Ctrl+Shift+T**. Click **×** to close a tab or press **Ctrl+Shift+W** to close the active one. **Ctrl+PageDown** and **Ctrl+PageUp** cycle forward and backward. Closing the last tab opens a fresh shell.
-- Tabs show the shell name. On Linux, a tab also shows the foreground command when the PTY and `/proc` report it.
-- On Linux, new tabs open in the active shell’s working directory when ai-term can read it from `/proc`. Otherwise they open in ai-term’s own working directory. **Send** and **Suggest** include the active shell’s directory when it is available.
+- Tabs show the shell name. On Unix, an idle tab also shows the PTY name when available, for example `bash: pts/1`. On Linux, an observed foreground command takes its place, for example `bash: cargo`.
+- On Linux, new tabs open in the active shell’s working directory when ai-term can read it from `/proc`. Otherwise they open in ai-term’s own working directory. When observed, the directory appears in the status bar and is included with **Send** and **Suggest**.
 - Scroll the wheel over the terminal to review up to 2,000 lines of output. **Shift+PageUp** and **Shift+PageDown** move one screen at a time. Typing or pasting returns to the live screen. Full-screen programs such as vim keep their own scrolling controls.
 - Drag across cells to select text. **Ctrl+Shift+C** or **Ctrl+C** copies the selection. With the selection cleared, **Ctrl+C** interrupts the foreground program. Click the terminal to clear the selection.
 - Paste with **Ctrl+Shift+V**. On Linux, finishing a drag puts the selected text on the PRIMARY selection. Middle-click in the terminal to paste PRIMARY. On macOS, **Cmd+C** and **Cmd+V** also copy and paste.
@@ -59,6 +59,7 @@ Open the gear in the assistant and click **Test connection** to try a short chat
 ## Using the assistant
 
 - Press **Ctrl+K** to focus the assistant composer. Click **Send** to ask a question or **Cancel** to stop the response. Earlier turns, including partial replies and errors, stay in the panel for this session. **Clear** removes them when the assistant is idle.
+- After a **Send** or **Suggest** request finishes, the provider chip and status bar show how long it took. The duration updates when the next request finishes.
 - Click **Suggest**, even with an empty composer, to ask the selected profile for a next step based on the active tab’s live screen. If the screen contains text such as `error` or `failed`, the terminal also offers a **Suggest** button. The offer appears outside full-screen programs and waits for your click.
 - A completed reply can offer a command. **Insert** pastes it into the active tab for editing. **Run** sends it with Enter. Inserting a multiline command requires bracketed paste.
 - A completed **Suggest** reply with a command also shows an **AI Suggestion** card above the terminal’s last row. While it’s visible, **Tab** inserts, **Ctrl+Enter** runs, and **Alt+A** drafts a discussion. Tab and Ctrl+Enter pass through in the alternate screen or when Linux reports a foreground job. **Dismiss** hides the card and its Insert and Run actions while keeping the reply in history.

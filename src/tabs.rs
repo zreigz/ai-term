@@ -1,4 +1,5 @@
 use crate::{pty::Session, ui::terminal::TerminalView};
+use std::{borrow::Cow, path::Path};
 
 pub struct Tab {
     pub id: usize,
@@ -15,9 +16,15 @@ impl Tab {
             .map(|name| name.to_string_lossy())
             .filter(|name| !name.chars().any(char::is_control))
             .map_or_else(|| format!("Shell {}", self.id), |name| name.into_owned());
-        if let Some(command) = &self.session.foreground {
+        let suffix = self
+            .session
+            .foreground
+            .as_deref()
+            .map(Cow::Borrowed)
+            .or_else(|| self.session.tty_name.as_deref().and_then(tty_label));
+        if let Some(suffix) = suffix {
             label.push_str(": ");
-            label.push_str(command);
+            label.push_str(&suffix);
         }
         const LIMIT: usize = 24;
         if label.chars().count() > LIMIT {
@@ -25,6 +32,15 @@ impl Tab {
         }
         label
     }
+}
+
+fn tty_label(tty: &Path) -> Option<Cow<'_, str>> {
+    let name = match tty.strip_prefix("/dev") {
+        Ok(relative) => relative.as_os_str(),
+        Err(_) => tty.file_name()?,
+    }
+    .to_string_lossy();
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
 }
 
 pub struct Tabs {
@@ -101,16 +117,21 @@ mod tests {
     }
 
     #[test]
-    fn labels_use_the_shell_basename_and_observed_foreground_command() {
+    fn labels_prefer_the_foreground_command_to_the_idle_tty_name() {
         let mut tabs = Tabs::new(session());
         let tab = tabs.active_mut();
         tab.session.shell = std::path::Path::new("bin").join("bash");
         assert_eq!(tab.label(), "bash");
+        tab.session.tty_name = Some("/dev/pts/1".into());
+        assert_eq!(tab.label(), "bash: pts/1");
         tab.session.foreground = Some("cargo".into());
         assert_eq!(tab.label(), "bash: cargo");
         tab.session.foreground = Some("界".repeat(25));
         assert_eq!(tab.label(), format!("bash: {}…", "界".repeat(17)));
         tab.session.foreground = None;
+        tab.session.tty_name = Some("/dev/ttys001".into());
+        assert_eq!(tab.label(), "bash: ttys001");
+        tab.session.tty_name = Some("/dev/bad\nname".into());
         assert_eq!(tab.label(), "bash");
     }
 
