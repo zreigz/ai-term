@@ -1,0 +1,10 @@
+[licenses]
+allow = [
+    "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib",
+    "MIT-0", "0BSD", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0",
+    "CC0-1.0", "BSL-1.0", "OFL-1.1", "Ubuntu-font-1.0",
+    "CDLA-Permissive-2.0", "MPL-2.0",
+]
+
+[bans]
+deny = [{ name = "openssl" }, { name = "openssl-sys" }, { name = "native-tls" }]
