@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod git;
+
 use crate::{protocol::PtyInput, term::Terminal};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -16,6 +19,7 @@ pub struct Session {
     pub tty_name: Option<PathBuf>,
     pub foreground: Option<String>,
     pub cwd: Option<String>,
+    pub branch: Option<String>,
     pub status: String,
     events: Receiver<SessionEvent>,
 }
@@ -28,7 +32,11 @@ pub enum SessionEvent {
     #[cfg(target_os = "linux")]
     Foreground(Option<String>),
     #[cfg(target_os = "linux")]
-    Cwd(Option<String>),
+    Location {
+        cwd: Option<String>,
+        // An update can set or clear the branch, even if the cwd stayed the same.
+        branch_change: Option<Option<String>>,
+    },
     Stopped(String),
 }
 
@@ -42,6 +50,7 @@ impl Session {
             tty_name: None,
             foreground: None,
             cwd: None,
+            branch: None,
             status: "Starting shell…".into(),
             events,
         }
@@ -58,10 +67,16 @@ impl Session {
                 #[cfg(target_os = "linux")]
                 SessionEvent::Foreground(command) => self.foreground = command,
                 #[cfg(target_os = "linux")]
-                SessionEvent::Cwd(cwd) => self.cwd = cwd,
+                SessionEvent::Location { cwd, branch_change } => {
+                    self.cwd = cwd;
+                    if let Some(branch) = branch_change {
+                        self.branch = branch;
+                    }
+                }
                 SessionEvent::Stopped(message) => {
                     self.foreground = None;
                     self.cwd = None;
+                    self.branch = None;
                     self.status = message;
                 }
             }
@@ -165,13 +180,21 @@ fn run(
     #[cfg(target_os = "linux")]
     let (mut next_poll, mut foreground) = (std::time::Instant::now(), None);
     #[cfg(target_os = "linux")]
-    let mut cwd = None;
+    let (mut cwd, mut branch) = (None, None);
     #[cfg(target_os = "linux")]
     let mut refresh_cwd = || {
         let observed = pid.and_then(shell_cwd);
-        if observed != cwd {
+        let observed_branch = observed
+            .as_deref()
+            .and_then(|dir| git::branch(Path::new(dir)));
+        let branch_change = (observed_branch != branch).then(|| observed_branch.clone());
+        if observed != cwd || branch_change.is_some() {
             cwd = observed.clone();
-            notify(SessionEvent::Cwd(observed.clone()));
+            branch = observed_branch;
+            notify(SessionEvent::Location {
+                cwd: observed.clone(),
+                branch_change,
+            });
         }
         observed
     };
@@ -271,6 +294,9 @@ mod tests {
         ));
         let subdir = root.join("sub dir");
         std::fs::create_dir(&root).unwrap();
+        let git_dir = root.join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::create_dir(&subdir).unwrap();
         std::fs::create_dir(root.join(OsStr::from_bytes(b"bad-\xff"))).unwrap();
 
@@ -280,6 +306,12 @@ mod tests {
             move || Some(root)
         });
         wait_for_cwd(&mut source, Some(&root));
+        assert_eq!(source.branch.as_deref(), Some("main"));
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+        wait_for(|| {
+            source.poll();
+            source.branch.as_deref() == Some("topic")
+        });
         source
             .input
             .send(PtyInput::Bytes(b"cd 'sub dir'\r".to_vec()))
@@ -295,12 +327,20 @@ mod tests {
         wait_for(|| shell_cwd(pid).as_deref() == root.to_str());
         let mut tab = source.start_tab(ctx.clone());
         wait_for_cwd(&mut tab, Some(&root));
+        assert_eq!(tab.branch.as_deref(), Some("topic"));
+        tab.input.send(PtyInput::Bytes(b"exit\r".to_vec())).unwrap();
+        wait_for(|| {
+            tab.poll();
+            tab.status.starts_with("Shell exited")
+        });
+        assert_eq!(tab.branch, None);
 
         source
             .input
             .send(PtyInput::Bytes(b"cd bad-*\r".to_vec()))
             .unwrap();
         wait_for_cwd(&mut source, None);
+        assert_eq!(source.branch, None);
         let mut fallback = source.start_tab(ctx);
         wait_for_cwd(&mut fallback, Some(&std::env::current_dir().unwrap()));
         std::fs::remove_dir_all(root).unwrap();
@@ -324,7 +364,7 @@ mod tests {
         });
         let next = || loop {
             let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
-            if !matches!(event, SessionEvent::Cwd(_)) {
+            if !matches!(event, SessionEvent::Location { .. }) {
                 break event;
             }
         };
