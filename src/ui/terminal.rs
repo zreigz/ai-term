@@ -1,14 +1,11 @@
 use crate::protocol::PtyInput;
 use crate::pty::Session;
 use crate::term::{Color, INITIAL_SIZE, InputModes, Selection};
-use crate::{theme, ui::assistant};
+use crate::ui::{assistant, theme};
 use eframe::egui::{
-    self, Align2, Color32, Event, FontId, Key, PointerButton, Rect, Response, Sense, Ui, Vec2,
+    self, Align2, Color32, Event, Key, PointerButton, Rect, Response, Sense, TextStyle, Ui, Vec2,
 };
 use std::num::NonZeroU16;
-
-pub const BACKGROUND: Color32 = Color32::from_rgb(15, 18, 22);
-const FOREGROUND: Color32 = Color32::from_rgb(219, 224, 229);
 
 pub struct TerminalView {
     pub size: (u16, u16),
@@ -35,9 +32,10 @@ impl TerminalView {
         &mut self,
         ui: &mut Ui,
         session: &Session,
-        suggestion: Option<&str>,
+        suggestion: Option<assistant::TerminalSuggestion<'_>>,
+        error_offer: bool,
     ) -> Option<assistant::Action> {
-        let font = FontId::monospace(15.0);
+        let font = TextStyle::Monospace.resolve(ui.style());
         let cell = ui.fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = response.rect;
@@ -48,11 +46,21 @@ impl TerminalView {
         let cols = dimension(rect.width(), cell.x);
         // Float above the final input row without resizing the PTY or its scrollback.
         let last_row = rect.top() + f32::from(rows.get() - 1) * cell.y;
-        let strip = suggestion.map(|_| {
+        let header =
+            (ui.text_style_height(&TextStyle::Button) + 4.).max(ui.spacing().interact_size.y);
+        let anchored = |width: f32, height, bottom| {
             Align2::RIGHT_BOTTOM.align_size_within_rect(
-                egui::vec2(rect.width().min(560.), 34.),
-                rect.with_max_y(last_row),
+                egui::vec2(rect.width().min(width), height),
+                rect.with_max_y(bottom),
             )
+        };
+        let strip = suggestion.map(|s| {
+            let mut height =
+                header + cell.y + ui.text_style_height(&TextStyle::Small) + 2. * (4. + 8. + 1.);
+            if s.kind == assistant::TurnKind::Suggest && s.explanation.is_some() {
+                height += ui.text_style_height(&TextStyle::Body) + 4.;
+            }
+            anchored(480., height, last_row)
         });
         if self.size != (rows.get(), cols.get()) {
             self.size = (rows.get(), cols.get());
@@ -63,8 +71,16 @@ impl TerminalView {
                 rows: rows.get(),
                 cols: cols.get(),
             });
+            ui.ctx().request_repaint(); // The status bar was laid out before the grid.
         }
         let modes = session.terminal.input_modes();
+        let offer = (error_offer && !modes.alternate_screen).then(|| {
+            anchored(
+                312.,
+                header + 18.,
+                strip.map_or(last_row, |card| card.top() - 4.),
+            )
+        });
         if self.alternate_screen != modes.alternate_screen {
             self.alternate_screen = modes.alternate_screen;
             self.selection = None;
@@ -77,6 +93,7 @@ impl TerminalView {
                     &mut input.events,
                     rect,
                     strip,
+                    offer,
                     modes.bracketed_paste,
                     |bytes| {
                         let _ = self.send_input(session, bytes);
@@ -108,14 +125,17 @@ impl TerminalView {
                 Color::Idx(i @ 0..8) if c.bold => Color::Idx(i + 8),
                 color => color,
             };
-            let (mut fg, mut bg) = (resolve(fg, FOREGROUND), resolve(c.bg, BACKGROUND));
+            let (mut fg, mut bg) = (
+                resolve(fg, theme::TEXT_PRIMARY),
+                resolve(c.bg, theme::BG_TERMINAL),
+            );
             if c.inverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
             if c.dim {
                 fg = fg.gamma_multiply(0.65);
             }
-            if bg != BACKGROUND {
+            if bg != theme::BG_TERMINAL {
                 painter.rect_filled(r, 0, bg);
             }
             if !c.text.is_empty() {
@@ -126,7 +146,7 @@ impl TerminalView {
             }
         }
         if let Some(((r1, c1), (r2, c2))) = grid.selection {
-            let highlight = Color32::from_rgba_unmultiplied(110, 165, 255, 96);
+            let highlight = ui.visuals().selection.bg_fill;
             for row in r1..=r2 {
                 let left = if row == r1 { c1 } else { 0 };
                 let right = if row == r2 { c2 } else { cols.get() };
@@ -140,15 +160,26 @@ impl TerminalView {
         if let Some((r, c)) = grid.cursor {
             let cursor = Rect::from_min_size(pos(r, c.min(cols.get() - 1)), cell);
             let color = if response.has_focus() {
-                FOREGROUND
+                theme::TEXT_PRIMARY
             } else {
-                Color32::DARK_GRAY
+                theme::TEXT_MUTED
             };
             painter.rect_stroke(cursor, 0, (1.0, color), egui::StrokeKind::Inside);
         }
-        suggestion
+        let command_action = suggestion
             .zip(strip)
-            .and_then(|(command, area)| suggestion_strip(ui, area, command, modes.bracketed_paste))
+            .and_then(|(s, area)| suggestion_strip(ui, area, s, modes.bracketed_paste));
+        let offer_action = offer.and_then(|area| {
+            overlay_frame(ui, area, "error-text-offer", |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let suggest = ui.button("Suggest");
+                    ui.add(egui::Label::new("Screen contains error text").truncate());
+                    suggest.clicked().then_some(assistant::Action::Suggest)
+                })
+                .inner
+            })
+        });
+        command_action.or(offer_action)
     }
 
     fn handle_pointer(&mut self, ui: &Ui, response: &Response, cell: Vec2, session: &Session) {
@@ -274,34 +305,79 @@ impl TerminalView {
     }
 }
 
-fn suggestion_strip(
+fn overlay_frame(
     ui: &mut Ui,
     rect: Rect,
-    command: &str,
-    bracketed: bool,
+    id: &str,
+    contents: impl FnOnce(&mut Ui) -> Option<assistant::Action>,
 ) -> Option<assistant::Action> {
     let mut strip = ui.new_child(
         egui::UiBuilder::new()
-            .id_salt("command-suggestion")
+            .id_salt(id)
             .max_rect(rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center))
+            .layout(egui::Layout::top_down(egui::Align::Min))
             .sense(Sense::click_and_drag()),
     );
+    strip.shrink_clip_rect(rect);
     egui::Frame::new()
-        .fill(theme::SURFACE)
-        .stroke((1., theme::BORDER))
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .fill(theme::SUGGESTION_FILL)
+        .stroke((1., theme::ACCENT_AI))
+        .corner_radius(theme::CARD_RADIUS)
+        .inner_margin(8)
         .show(&mut strip, |ui| {
             ui.set_min_size(ui.available_size());
-            let action = assistant::command_buttons(ui, command, bracketed);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(command).monospace()).truncate())
-                    .on_hover_text(command);
-            });
-            action
+            ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
+            ui.spacing_mut().button_padding = egui::vec2(6., 2.);
+            contents(ui)
         })
         .inner
+}
+
+fn suggestion_strip(
+    ui: &mut Ui,
+    rect: Rect,
+    suggestion: assistant::TerminalSuggestion<'_>,
+    bracketed: bool,
+) -> Option<assistant::Action> {
+    let is_suggest = suggestion.kind == assistant::TurnKind::Suggest;
+    overlay_frame(ui, rect, "command-suggestion", |ui| {
+        let action = ui
+            .horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(if is_suggest {
+                        "AI Suggestion"
+                    } else {
+                        "Suggestion"
+                    })
+                    .strong()
+                    .color(theme::ACCENT_AI),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if is_suggest {
+                        ui.button("Dismiss")
+                            .clicked()
+                            .then_some(assistant::Action::Dismiss)
+                    } else {
+                        assistant::command_buttons(ui, suggestion.command, bracketed)
+                    }
+                })
+                .inner
+            })
+            .inner;
+        if is_suggest && let Some(line) = suggestion.explanation {
+            ui.add(egui::Label::new(line).truncate());
+        }
+        ui.add(egui::Label::new(egui::RichText::new(suggestion.command).monospace()).truncate());
+        let hint = if is_suggest {
+            "Tab Accept & Insert | Ctrl+Enter Run | Alt+A Discuss"
+        } else {
+            "Copy or Discuss in the assistant"
+        };
+        ui.add(
+            egui::Label::new(egui::RichText::new(hint).small().color(theme::TEXT_MUTED)).truncate(),
+        );
+        action
+    })
 }
 
 pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
@@ -316,6 +392,7 @@ fn consume_middle_click_paste(
     events: &mut Vec<Event>,
     rect: Rect,
     strip: Option<Rect>,
+    offer: Option<Rect>,
     bracketed: bool,
     mut send: impl FnMut(Vec<u8>),
 ) -> bool {
@@ -324,6 +401,7 @@ fn consume_middle_click_paste(
         if let Event::MiddleClickPaste { pos, text } = event
             && rect.contains(*pos)
             && !strip.is_some_and(|strip| strip.contains(*pos))
+            && !offer.is_some_and(|offer| offer.contains(*pos))
         {
             send(paste(text, bracketed));
             false
@@ -401,22 +479,22 @@ fn encode(event: &Event, modes: &InputModes, selected: bool) -> Option<Input> {
 
 fn resolve(color: Color, default: Color32) -> Color32 {
     const ANSI: [[u8; 3]; 16] = [
-        [0, 0, 0],
-        [205, 60, 65],
-        [92, 175, 96],
-        [202, 166, 64],
-        [80, 125, 198],
-        [174, 101, 178],
-        [65, 170, 174],
-        [200, 200, 200],
-        [115, 115, 115],
-        [255, 98, 105],
-        [138, 224, 145],
-        [255, 214, 99],
-        [128, 165, 245],
-        [230, 154, 228],
-        [114, 219, 218],
-        [255, 255, 255],
+        [48, 56, 73],
+        [201, 111, 121],
+        [124, 167, 130],
+        [195, 164, 112],
+        [116, 148, 198],
+        [166, 133, 195],
+        [109, 171, 177],
+        [184, 193, 210],
+        [103, 116, 139],
+        [231, 148, 156],
+        [161, 200, 161],
+        [226, 195, 146],
+        [151, 181, 227],
+        [199, 165, 223],
+        [145, 202, 207],
+        [226, 232, 240],
     ];
     let rgb = match color {
         Color::Default => return default,
@@ -449,6 +527,8 @@ mod tests {
         let outside = middle_click(egui::pos2(90., 12.));
         let strip = Rect::from_min_size(egui::pos2(40., 16.), egui::vec2(40., 8.));
         let over_strip = middle_click(strip.center());
+        let offer = Rect::from_min_size(egui::pos2(45., 4.), egui::vec2(35., 8.));
+        let over_offer = middle_click(offer.center());
         for bracketed_paste in [false, true] {
             let modes = InputModes {
                 application_cursor: false,
@@ -461,6 +541,7 @@ mod tests {
             let mut events = vec![
                 outside.clone(),
                 over_strip.clone(),
+                over_offer.clone(),
                 middle_click(rect.center()),
                 clipboard.clone(),
             ];
@@ -469,13 +550,19 @@ mod tests {
                 &mut events,
                 rect,
                 Some(strip),
+                Some(offer),
                 bracketed_paste,
                 |bytes| sent.push(bytes)
             ));
             assert_eq!(sent, [expected]);
             assert_eq!(
                 events,
-                [outside.clone(), over_strip.clone(), clipboard.clone()]
+                [
+                    outside.clone(),
+                    over_strip.clone(),
+                    over_offer.clone(),
+                    clipboard.clone()
+                ]
             );
         }
     }

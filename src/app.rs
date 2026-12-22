@@ -3,21 +3,24 @@ use crate::config::Config;
 use crate::protocol::{AiCommand, AiEvent, AiRequest, Backend};
 use crate::pty;
 use crate::tabs::Tabs;
-use crate::theme;
 use crate::ui::{
-    assistant::{self, Assistant},
+    assistant::{self, Assistant, TurnKind},
     settings::{self, Settings},
-    terminal,
+    terminal, theme,
 };
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{self, Align, Button, Frame, Label, Layout, Margin, RichText, Ui};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
+
+const SUGGEST_QUESTION: &str = "What is the next useful step based on the live terminal screen? Give a short explanation and one shell command in a fenced code block.";
 
 pub struct App {
     tabs: Tabs,
     ai: UnboundedSender<AiCommand>,
     events: Receiver<AiEvent>,
     assistant: Assistant,
+    // Shortcuts apply only after the user has seen the card for this tab and turn.
+    shown_suggestion: Option<(usize, usize)>,
     config: Config,
     loading: bool,
     saves: Sender<Config>,
@@ -47,6 +50,7 @@ impl App {
             ai,
             events,
             assistant: Assistant::default(),
+            shown_suggestion: None,
             config: Config::default(),
             loading: true,
             saves,
@@ -62,12 +66,40 @@ impl App {
         }
     }
 
+    fn can_prompt(&self) -> bool {
+        !self.loading && self.settings.is_none() && self.assistant.is_idle()
+    }
+
+    fn error_text_offer(&self) -> bool {
+        let terminal = &self.tabs.active().session.terminal;
+        if !self.can_prompt() || terminal.input_modes().alternate_screen {
+            return false;
+        }
+        let mut screen = terminal.contents_live();
+        screen.make_ascii_lowercase();
+        screen.contains("error") || screen.contains("failed")
+    }
+
     fn assistant_action(&mut self, action: assistant::Action) {
         use assistant::Action;
         match action {
             Action::Settings => self.settings = Some(Settings::new(&self.config)),
-            Action::Discuss(index) => self.assistant.discuss(index),
-            Action::Ask => {
+            Action::Discuss(index) => {
+                self.tabs.active_mut().terminal.focus_next = false;
+                self.assistant.discuss(index);
+            }
+            Action::Dismiss => self.assistant.dismiss(),
+            Action::Ask | Action::Suggest => {
+                if !self.can_prompt() {
+                    return;
+                }
+                let (kind, question) = match action {
+                    Action::Suggest => (TurnKind::Suggest, SUGGEST_QUESTION),
+                    _ => (TurnKind::Ask, self.assistant.prompt.trim()),
+                };
+                if question.is_empty() {
+                    return;
+                }
                 let Some(profile) = self
                     .config
                     .profiles
@@ -78,13 +110,13 @@ impl App {
                 };
                 let request = AiRequest {
                     profile: profile.clone(),
-                    prompt: self.assistant.prompt.trim().into(),
+                    prompt: question.into(),
                     terminal_context: self.tabs.active().session.terminal.contents_live(),
                     // No shell integration reports whether the user has changed directory.
                     cwd: None,
                 };
                 self.assistant
-                    .start(request.prompt.clone(), profile.name.clone());
+                    .start(kind, request.prompt.clone(), profile.name.clone());
                 self.send_chat(AiCommand::Prompt(request));
             }
             Action::Cancel => {
@@ -95,7 +127,9 @@ impl App {
                 if let Some(command) = self.assistant.latest_command() {
                     let tab = self.tabs.active_mut();
                     let bracketed = tab.session.terminal.input_modes().bracketed_paste;
-                    if matches!(action, Action::Insert) && !bracketed && command.contains('\n') {
+                    if matches!(action, Action::Insert)
+                        && !assistant::can_insert(command, bracketed)
+                    {
                         return;
                     }
                     let mut bytes = terminal::paste(command, bracketed);
@@ -104,11 +138,67 @@ impl App {
                     }
                     if tab.terminal.send_input(&tab.session, bytes).is_err() {
                         self.assistant.notice = Some("Shell is disconnected".into());
+                    } else {
+                        self.assistant.dismiss();
                     }
                     tab.terminal.focus_next = true;
                 }
             }
         }
+    }
+
+    fn suggestion_shortcut(&self, events: &mut Vec<egui::Event>) -> Option<assistant::Action> {
+        let tab = self.tabs.active();
+        let suggestion = self.assistant.terminal_suggestion()?;
+        if self.settings.is_some()
+            || suggestion.kind != TurnKind::Suggest
+            || self.shown_suggestion != Some((tab.id, suggestion.index))
+        {
+            return None;
+        }
+        let modes = tab.session.terminal.input_modes();
+        let can_accept = !modes.alternate_screen
+            && tab.session.foreground.is_none()
+            && assistant::can_insert(suggestion.command, modes.bracketed_paste);
+        let mut action = None;
+        let mut skip_alt_text = false;
+        events.retain(|event| {
+            // egui-winit can emit the typed character immediately after Alt+A.
+            if std::mem::take(&mut skip_alt_text) && matches!(event, egui::Event::Text(_)) {
+                return false;
+            }
+            let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            use egui::{Key, Modifiers};
+            let pressed = match key {
+                Key::Tab if modifiers.is_none() && can_accept => assistant::Action::Insert,
+                Key::Enter
+                    if can_accept
+                        && !modifiers.mac_cmd
+                        && modifiers.matches_exact(Modifiers::CTRL) =>
+                {
+                    assistant::Action::Run
+                }
+                Key::A if modifiers.matches_exact(Modifiers::ALT) => {
+                    skip_alt_text = true;
+                    assistant::Action::Discuss(suggestion.index)
+                }
+                _ => return true,
+            };
+            if !repeat && action.is_none() {
+                action = Some(pressed);
+            }
+            false
+        });
+        action
     }
 
     fn settings_action(&mut self, action: settings::Action) {
@@ -175,16 +265,24 @@ impl App {
                 let active = index == self.tabs.active_index;
                 let label = tab.label();
                 let fill = if active {
-                    theme::ACCENT_FILL
+                    theme::BG_CARD
                 } else {
-                    theme::SURFACE
+                    theme::BG_PANEL
                 };
-                let ink = if active { theme::TEXT } else { theme::MUTED };
+                let ink = if active {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                };
                 let buttons = ui.push_id(tab.id, |ui| {
                     Frame::new()
                         .fill(fill)
-                        .corner_radius(6)
-                        .inner_margin(Margin::symmetric(5, 2))
+                        .corner_radius(egui::CornerRadius {
+                            nw: 6,
+                            ne: 6,
+                            ..Default::default()
+                        })
+                        .inner_margin(Margin::symmetric(4, 0))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 2.;
                             let name = Button::new(RichText::new(&label).color(ink))
@@ -228,6 +326,7 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().button_padding = egui::vec2(6., 3.);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !self.loading
                 && let Some(profile) = self
@@ -236,25 +335,30 @@ impl App {
                     .iter()
                     .find(|p| p.name == self.config.active)
             {
-                let (kind, detail) = match &profile.backend {
-                    Backend::Cli(cli) => ("CLI", &cli.command),
-                    Backend::GenAi(g) if g.is_local => ("Local", &g.model),
-                    Backend::GenAi(g) => ("Cloud", &g.model),
+                let (dot, badge) = match &profile.backend {
+                    Backend::Cli(cli) => (theme::STATUS_CLI, format!("CLI: {}", cli.command)),
+                    Backend::GenAi(g) => {
+                        let (color, kind) = if g.is_local {
+                            (theme::STATUS_OK, "Local AI")
+                        } else {
+                            (theme::STATUS_WARN, "Cloud")
+                        };
+                        (color, format!("{kind}: {:?} ({})", g.provider, g.model))
+                    }
                 };
-                let badge = format!("{kind} · {detail}");
-                let max_width = ui.available_width() / 3.;
+                let max_width = ui.available_width() * 0.40;
                 Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke((1., theme::BORDER))
-                    .corner_radius(12)
-                    .inner_margin(Margin::symmetric(10, 4))
+                    .fill(theme::BG_CARD)
+                    .stroke((1., theme::BORDER_SUBTLE))
+                    .corner_radius(theme::BADGE_RADIUS)
+                    .inner_margin(Margin::symmetric(8, 3))
                     .show(ui, |ui| {
                         ui.set_max_width(max_width);
-                        ui.add(
-                            Label::new(RichText::new(&badge).strong().color(theme::ACCENT))
-                                .truncate(),
-                        )
-                        .on_hover_text(&badge);
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        ui.add(Label::new(RichText::new(&badge).size(12.)).truncate());
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(7.), egui::Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 3.5, dot);
                     });
             }
             if self.settings.is_some() {
@@ -268,46 +372,50 @@ impl App {
 
     fn status_bar(&self, ui: &mut Ui) {
         let tab = self.tabs.active();
+        let session = &tab.session;
         let (rows, cols) = tab.terminal.size;
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{cols}×{rows}"))
-                    .small()
-                    .family(egui::FontFamily::Monospace)
-                    .color(theme::MUTED),
-            )
-            .on_hover_text("Columns × rows");
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let status =
-                    ui.add(Label::new(RichText::new(&tab.session.status).small()).truncate());
-                if let Some(pid) = tab.session.shell_pid {
-                    status.on_hover_text(format!("Shell PID {pid}"));
-                }
-                if let Some(tty) = &tab.session.tty_name {
-                    ui.separator();
-                    ui.add(
-                        Label::new(
-                            RichText::new(tty.to_string_lossy())
-                                .small()
-                                .color(theme::MUTED),
-                        )
-                        .truncate(),
-                    );
-                }
-            });
+        let shell = session.shell.file_name().map(|name| name.to_string_lossy());
+        let mut fields = Vec::new();
+        match (&session.tty_name, shell) {
+            (Some(tty), Some(shell)) => fields.push(format!("PTY: {} ({shell})", tty.display())),
+            (Some(tty), None) => fields.push(format!("PTY: {}", tty.display())),
+            (None, Some(shell)) => fields.push(shell.into_owned()),
+            (None, None) => {}
+        }
+        fields.push(format!("{cols}×{rows} cells"));
+        if let Some(command) = &session.foreground {
+            fields.push(command.clone());
+        }
+        // Keep startup, exit and PTY errors visible without repeating the connection banner.
+        if !session.status.ends_with(" • connected") {
+            fields.push(session.status.clone());
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let status = ui.add(
+                Label::new(
+                    RichText::new(fields.join("  |  "))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                )
+                .truncate(),
+            );
+            if let Some(pid) = session.shell_pid {
+                status.on_hover_text(format!("Shell PID {pid}"));
+            }
         });
     }
 }
 
 #[derive(Debug, PartialEq)]
-enum TabShortcut {
+enum Shortcut {
     Open,
     Close,
     Next,
     Previous,
+    FocusComposer,
 }
 
-fn take_tab_shortcuts(events: &mut Vec<egui::Event>) -> Vec<TabShortcut> {
+fn take_shortcuts(events: &mut Vec<egui::Event>) -> Vec<Shortcut> {
     use egui::{Event, Key};
     let mut shortcuts = Vec::new();
     events.retain(|event| {
@@ -325,10 +433,11 @@ fn take_tab_shortcuts(events: &mut Vec<egui::Event>) -> Vec<TabShortcut> {
             return true;
         }
         let shortcut = match (key, modifiers.shift) {
-            (Key::T, true) => TabShortcut::Open,
-            (Key::W, true) => TabShortcut::Close,
-            (Key::PageDown, false) => TabShortcut::Next,
-            (Key::PageUp, false) => TabShortcut::Previous,
+            (Key::K, false) => Shortcut::FocusComposer,
+            (Key::T, true) => Shortcut::Open,
+            (Key::W, true) => Shortcut::Close,
+            (Key::PageDown, false) => Shortcut::Next,
+            (Key::PageUp, false) => Shortcut::Previous,
             _ => return true,
         };
         if !repeat {
@@ -373,15 +482,19 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         if self.settings.is_none() {
-            for shortcut in ui.input_mut(|i| take_tab_shortcuts(&mut i.events)) {
+            for shortcut in ui.input_mut(|i| take_shortcuts(&mut i.events)) {
                 egui::Popup::close_all(ui.ctx());
                 match shortcut {
-                    TabShortcut::Open => self.tabs.open(pty::start(ui.ctx().clone())),
-                    TabShortcut::Close => self
+                    Shortcut::Open => self.tabs.open(pty::start(ui.ctx().clone())),
+                    Shortcut::Close => self
                         .tabs
                         .close(self.tabs.active_index, || pty::start(ui.ctx().clone())),
-                    TabShortcut::Next => self.tabs.next(),
-                    TabShortcut::Previous => self.tabs.previous(),
+                    Shortcut::Next => self.tabs.next(),
+                    Shortcut::Previous => self.tabs.previous(),
+                    Shortcut::FocusComposer => {
+                        self.tabs.active_mut().terminal.focus_next = false;
+                        self.assistant.focus_composer();
+                    }
                 }
             }
         }
@@ -399,30 +512,35 @@ impl eframe::App for App {
             self.config.active = profiles[(index + 1) % profiles.len()].name.clone();
         }
         let modal = self.settings.is_some();
+        if let Some(action) = ui.input_mut(|input| self.suggestion_shortcut(&mut input.events)) {
+            self.assistant_action(action);
+        }
         egui::Panel::top("top-bar")
-            .exact_size(46.)
+            .resizable(false)
+            .exact_size(34.)
             .frame(
                 Frame::new()
-                    .fill(theme::CHROME)
-                    .inner_margin(Margin::symmetric(12, 4)),
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(Margin::symmetric(12, 2)),
             )
             .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status")
+            .resizable(false)
             .exact_size(24.)
             .frame(
                 Frame::new()
-                    .fill(theme::CHROME)
+                    .fill(theme::BG_PANEL)
                     .inner_margin(Margin::symmetric(12, 3)),
             )
             .show(ui, |ui| self.status_bar(ui));
         egui::Panel::right("assistant")
             .resizable(true)
-            .default_size(335.)
+            .default_size(ui.available_width() * 0.35)
             .min_size(250.)
             .max_size((ui.available_width() - 200.).max(250.))
-            .frame(Frame::new().fill(theme::PANEL).inner_margin(12))
+            .frame(Frame::new().fill(theme::BG_PANEL).inner_margin(12))
             .show(ui, |ui| {
-                if modal || self.loading {
+                if modal {
                     ui.disable();
                 }
                 let bracketed = self
@@ -432,28 +550,31 @@ impl eframe::App for App {
                     .terminal
                     .input_modes()
                     .bracketed_paste;
-                if let Some(action) = self.assistant.show(ui, &mut self.config, bracketed) {
+                let config = (!self.loading).then_some(&mut self.config);
+                if let Some(action) = self.assistant.show(ui, config, bracketed) {
                     self.assistant_action(action);
                 }
             });
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(terminal::BACKGROUND)
-                    .inner_margin(8),
-            )
+            .frame(egui::Frame::new().fill(theme::BG_TERMINAL).inner_margin(12))
             .show(ui, |ui| {
                 if self.settings.is_some() {
                     ui.disable();
                 }
+                let error_offer = self.error_text_offer();
                 let tab = self.tabs.active_mut();
                 let suggestion = self
                     .assistant
                     .terminal_suggestion()
                     .filter(|_| self.settings.is_none());
                 let action = ui
-                    .push_id(tab.id, |ui| tab.terminal.show(ui, &tab.session, suggestion))
+                    .push_id(tab.id, |ui| {
+                        tab.terminal.show(ui, &tab.session, suggestion, error_offer)
+                    })
                     .inner;
+                self.shown_suggestion = suggestion
+                    .filter(|s| s.kind == TurnKind::Suggest)
+                    .map(|s| (tab.id, s.index));
                 if let Some(action) = action {
                     self.assistant_action(action);
                 }
@@ -469,13 +590,18 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::PtyInput;
+    use assistant::Action;
     use egui::{Event, Key, Modifiers};
 
-    #[test]
-    fn discuss_only_fills_the_composer_for_the_selected_turn() {
+    fn test_app() -> (
+        App,
+        Receiver<PtyInput>,
+        tokio::sync::mpsc::UnboundedReceiver<AiCommand>,
+    ) {
         let (input, shell) = crossbeam_channel::unbounded();
-        let (ai, mut chat) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App {
+        let (ai, chat) = tokio::sync::mpsc::unbounded_channel();
+        let app = App {
             tabs: Tabs::new(pty::Session::new(
                 "bash".into(),
                 input,
@@ -484,6 +610,7 @@ mod tests {
             ai,
             events: crossbeam_channel::never(),
             assistant: Assistant::default(),
+            shown_suggestion: None,
             config: Config::default(),
             loading: false,
             saves: crossbeam_channel::unbounded().0,
@@ -491,8 +618,81 @@ mod tests {
             settings: None,
             diagnostic_busy: false,
         };
+        (app, shell, chat)
+    }
+
+    #[test]
+    fn suggest_uses_the_active_screen_and_profile_only_on_request() {
+        let (mut app, shell, mut chat) = test_app();
+        app.tabs.active().session.terminal.process(b"old tab");
+        let (input, active_shell) = crossbeam_channel::unbounded();
+        app.tabs.open(pty::Session::new(
+            "sh".into(),
+            input,
+            crossbeam_channel::never(),
+        ));
+        let mut profile = app.config.profiles[0].clone();
+        profile.name = "selected".into();
+        app.config.active = profile.name.clone();
+        app.config.profiles.push(profile.clone());
+        let terminal = app.tabs.active().session.terminal.clone();
+        terminal.resize(2.try_into().unwrap(), 40.try_into().unwrap());
+        terminal.process(b"old line\r\nbuild FAILED\r\n$ ");
+        terminal.scroll_by(1);
+        assert!(app.error_text_offer());
+        assert!(chat.try_recv().is_err());
+        assert!(app.assistant.prompt.is_empty());
+
+        app.assistant_action(Action::Suggest);
+        let AiCommand::Prompt(request) = chat.try_recv().unwrap() else {
+            panic!("expected a prompt")
+        };
+        assert_eq!(request.prompt, SUGGEST_QUESTION);
+        assert_eq!(request.profile, profile);
+        assert_eq!(request.terminal_context, terminal.contents_live());
+        assert!(!request.terminal_context.contains("old"));
+        assert!(!app.error_text_offer());
+        app.assistant_action(Action::Suggest); // Already streaming.
+        app.handle_event(AiEvent::Token(
+            "Inspect the directory.\n```sh\npwd\n```".into(),
+        ));
+        app.handle_event(AiEvent::Done);
+        let card = app.assistant.terminal_suggestion().unwrap();
+        assert_eq!(card.command, "pwd");
+        assert_eq!(card.kind, TurnKind::Suggest);
+        assert!(chat.try_recv().is_err());
+        assert!(shell.is_empty() && active_shell.is_empty());
+    }
+
+    #[test]
+    fn error_offer_scans_only_the_live_main_screen_and_respects_request_availability() {
+        let (mut app, shell, mut chat) = test_app();
+        let terminal = app.tabs.active().session.terminal.clone();
+        terminal.resize(2.try_into().unwrap(), 40.try_into().unwrap());
+        terminal.process(b"Error\r\nline two\r\nline three");
+        terminal.scroll_by(1);
+        assert!(!app.error_text_offer());
+        terminal.process(b"\x1b[?1049hError");
+        assert!(!app.error_text_offer());
+        terminal.process(b"\x1b[?1049l\r\nerror");
+        assert!(app.error_text_offer());
+        app.loading = true;
+        assert!(!app.error_text_offer());
+        app.assistant_action(Action::Suggest);
+        app.loading = false;
+        app.settings = Some(Settings::new(&app.config));
+        assert!(!app.error_text_offer());
+        app.assistant_action(Action::Suggest);
+        assert!(chat.try_recv().is_err());
+        assert!(shell.is_empty());
+    }
+
+    #[test]
+    fn discuss_only_fills_the_composer_for_the_selected_turn() {
+        let (mut app, shell, mut chat) = test_app();
         for reply in ["The directory is empty.", "```sh\npwd\n```"] {
-            app.assistant.start("Where am I?".into(), "test".into());
+            app.assistant
+                .start(TurnKind::Ask, "Where am I?".into(), "test".into());
             app.assistant.push_token(reply);
             app.assistant.finish(None);
         }
@@ -507,22 +707,117 @@ mod tests {
                 chat.try_recv(),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty)
             ));
-            assert_eq!(app.assistant.terminal_suggestion(), Some("pwd"));
+            assert_eq!(app.assistant.terminal_suggestion().unwrap().command, "pwd");
         }
     }
 
-    #[test]
-    fn tab_shortcuts_are_consumed_in_order_and_leave_shell_keys_alone() {
-        let press = |key, modifiers, repeat| Event::Key {
+    fn press(key: Key, modifiers: Modifiers, repeat: bool) -> Event {
+        Event::Key {
             key,
             modifiers,
             physical_key: None,
             pressed: true,
             repeat,
-        };
+        }
+    }
+
+    #[test]
+    fn tab_passes_through_until_the_displayed_command_can_be_inserted() {
+        let (mut app, shell, _chat) = test_app();
+        app.assistant
+            .start(TurnKind::Suggest, SUGGEST_QUESTION.into(), "test".into());
+        app.assistant.push_token("```sh\npwd\n```");
+        app.assistant.finish(None);
+        let tab = press(Key::Tab, Modifiers::NONE, false);
+        let mut events = vec![tab.clone()];
+        assert_eq!(app.suggestion_shortcut(&mut events), None); // Hasn't appeared yet.
+        app.shown_suggestion = Some((app.tabs.active().id, 0));
+        app.tabs.active_mut().session.foreground = Some("less".into());
+        assert_eq!(app.suggestion_shortcut(&mut events), None);
+        app.tabs.active_mut().session.foreground = None;
+        app.tabs.active().session.terminal.process(b"\x1b[?1049h");
+        assert_eq!(app.suggestion_shortcut(&mut events), None);
+        app.tabs.active().session.terminal.process(b"\x1b[?1049l");
+        app.settings = Some(Settings::new(&app.config));
+        assert_eq!(app.suggestion_shortcut(&mut events), None);
+        assert_eq!(events, [tab]);
+        assert!(shell.is_empty());
+        app.settings = None;
+        let insert = app.suggestion_shortcut(&mut events).unwrap();
+        assert_eq!(insert, Action::Insert);
+        app.assistant_action(insert);
+        assert!(events.is_empty());
+        assert!(matches!(shell.try_recv(), Ok(PtyInput::Bytes(bytes)) if bytes == b"pwd"));
+        assert!(app.assistant.terminal_suggestion().is_none());
+    }
+
+    #[test]
+    fn multiline_insert_waits_for_bracketed_paste_and_keeps_the_offer() {
+        let (mut app, shell, _chat) = test_app();
+        app.assistant
+            .start(TurnKind::Suggest, SUGGEST_QUESTION.into(), "test".into());
+        app.assistant.push_token("```sh\npwd\nls\n```");
+        app.assistant.finish(None);
+        app.shown_suggestion = Some((app.tabs.active().id, 0));
+        let tab = press(Key::Tab, Modifiers::NONE, false);
+        let mut events = vec![tab.clone()];
+        assert_eq!(app.suggestion_shortcut(&mut events), None);
+        assert_eq!(events, [tab]);
+        app.assistant_action(Action::Insert);
+        assert!(shell.is_empty());
+        assert!(app.assistant.terminal_suggestion().is_some());
+
+        app.tabs.active().session.terminal.process(b"\x1b[?2004h");
+        let insert = app.suggestion_shortcut(&mut events).unwrap();
+        app.assistant_action(insert);
+        assert!(
+            matches!(shell.try_recv(), Ok(PtyInput::Bytes(bytes)) if bytes == b"\x1b[200~pwd\nls\x1b[201~")
+        );
+        assert!(app.assistant.terminal_suggestion().is_none());
+    }
+
+    #[test]
+    fn discuss_shortcut_consumes_its_text_and_run_sends_the_offered_command_once() {
+        let (mut app, shell, mut chat) = test_app();
+        app.assistant
+            .start(TurnKind::Suggest, SUGGEST_QUESTION.into(), "test".into());
+        app.assistant.push_token("```sh\nls -l\n```");
+        app.assistant.finish(None);
+        app.shown_suggestion = Some((app.tabs.active().id, 0));
+        app.tabs.active_mut().session.foreground = Some("less".into());
+        let mut blocked = vec![press(Key::Enter, Modifiers::CTRL, false)];
+        assert_eq!(app.suggestion_shortcut(&mut blocked), None);
+        assert_eq!(blocked, [press(Key::Enter, Modifiers::CTRL, false)]);
+        app.tabs.active_mut().session.foreground = None;
+        let mut events = vec![
+            press(Key::A, Modifiers::ALT, false),
+            Event::Text("a".into()),
+        ];
+        let discuss = app.suggestion_shortcut(&mut events).unwrap();
+        assert_eq!(discuss, Action::Discuss(0));
+        app.assistant_action(discuss);
+        assert!(events.is_empty());
+        assert!(app.assistant.prompt.contains("ls -l"));
+        assert!(shell.is_empty() && chat.try_recv().is_err());
+
+        events.push(press(Key::Enter, Modifiers::CTRL, false));
+        let run = app.suggestion_shortcut(&mut events).unwrap();
+        assert_eq!(run, Action::Run);
+        app.assistant_action(run);
+        assert!(events.is_empty());
+        assert!(matches!(shell.try_recv(), Ok(PtyInput::Bytes(bytes)) if bytes == b"ls -l\r"));
+        assert!(app.assistant.terminal_suggestion().is_none());
+        app.assistant_action(Action::Run);
+        assert!(shell.is_empty() && chat.try_recv().is_err());
+    }
+
+    #[test]
+    fn shortcuts_are_consumed_in_order_and_leave_shell_keys_alone() {
         let ctrl = Modifiers::CTRL;
         let ctrl_shift = ctrl | Modifiers::SHIFT;
         let shell_keys = [
+            press(Key::Tab, Modifiers::NONE, false),
+            press(Key::K, ctrl_shift, false),
             press(Key::T, ctrl, false),
             press(Key::W, ctrl, false),
             press(Key::PageDown, Modifiers::NONE, false),
@@ -531,18 +826,20 @@ mod tests {
         let mut events = shell_keys.to_vec();
         events.extend([
             press(Key::T, ctrl_shift, false),
+            press(Key::K, ctrl, false),
             press(Key::PageUp, ctrl, false),
             press(Key::W, ctrl_shift, false),
             press(Key::W, ctrl_shift, true),
             press(Key::PageDown, ctrl, false),
         ]);
         assert_eq!(
-            take_tab_shortcuts(&mut events),
+            take_shortcuts(&mut events),
             [
-                TabShortcut::Open,
-                TabShortcut::Previous,
-                TabShortcut::Close,
-                TabShortcut::Next
+                Shortcut::Open,
+                Shortcut::FocusComposer,
+                Shortcut::Previous,
+                Shortcut::Close,
+                Shortcut::Next
             ]
         );
         assert_eq!(events, shell_keys);

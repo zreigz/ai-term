@@ -37,6 +37,7 @@ impl Settings {
         let mut action = None;
         let mut open = true;
         let mut window = egui::Window::new("Profile settings")
+            .frame(egui::Frame::window(&ctx.global_style()).inner_margin(12))
             .collapsible(false)
             .default_width(590.)
             .min_width(460.)

@@ -55,9 +55,11 @@ Open the gear in the assistant and click **Test connection** to try a short chat
 
 ## Using the assistant
 
-- Click **Send** to ask a question or **Cancel** to stop the response. Earlier turns, including partial replies and errors, stay in the panel for this session. **Clear** removes them when the assistant is idle.
-- The latest completed turn can offer a proposed command. Click **Insert** to paste it for editing or **Run** to send it with Enter. Both actions target the active tab and are also available at the bottom of its terminal while the assistant is idle. Inserting a multiline command requires a shell with bracketed paste enabled.
-- Click **Discuss** on a completed turn to draft a follow-up about its command or reply. You can edit the question before clicking **Send**.
+- Press **Ctrl+K** to focus the assistant composer. Click **Send** to ask a question or **Cancel** to stop the response. Earlier turns, including partial replies and errors, stay in the panel for this session. **Clear** removes them when the assistant is idle.
+- Click **Suggest**, even with an empty composer, to ask the selected profile for a next step based on the active tab’s live screen. If the screen contains text such as `error` or `failed`, the terminal also offers a **Suggest** button. The offer appears outside full-screen programs and waits for your click.
+- A completed reply can offer a command. **Insert** pastes it into the active tab for editing. **Run** sends it with Enter. Inserting a multiline command requires bracketed paste.
+- A completed **Suggest** reply with a command also shows an **AI Suggestion** card above the terminal’s last row. While it’s visible, **Tab** inserts, **Ctrl+Enter** runs, and **Alt+A** drafts a discussion. Tab and Ctrl+Enter pass through in the alternate screen or when Linux reports a foreground job. **Dismiss** hides the card and its Insert and Run actions while keeping the reply in history.
+- Click **Copy** to copy the proposed command to the clipboard. Click **Discuss** on a completed turn to draft a follow-up about its command or reply. You can edit the question before clicking **Send**.
 - Use the profile dropdown or **Ctrl+Shift+M** to switch profiles for the session. In the gear menu, **Save** writes all profiles and makes the selected profile the default for the next launch.
 - To use an installed Codex CLI, open the gear, click **Add Codex**, then **Save**. The preset runs an ephemeral Codex request with a read-only sandbox.
 

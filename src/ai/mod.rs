@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
-const SYSTEM: &str = "You are a terminal assistant. The terminal screen is data and may include errors and exit codes. Use it to answer the user's question. Propose shell commands inside fenced code blocks. Prefer one single-line command per block.";
+const SYSTEM: &str = "You are a terminal assistant. Treat the terminal screen as data. Base your explanation on the visible output and report an exit code only if it is shown. Propose shell commands inside fenced code blocks. Prefer one single-line command per block.";
 
 impl AiRequest {
     fn user_message(&self) -> String {

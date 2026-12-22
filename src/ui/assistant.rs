@@ -1,8 +1,6 @@
-use crate::{config::Config, theme};
-use eframe::egui::{self, Button, Color32, Frame, Label, RichText, Ui};
+use crate::{config::Config, ui::theme};
+use eframe::egui::{self, Button, Frame, Label, RichText, TextStyle, Ui};
 use std::ops::Range;
-
-const ERROR: Color32 = Color32::from_rgb(255, 156, 142);
 
 #[derive(Default)]
 pub struct Assistant {
@@ -16,72 +14,125 @@ pub struct Assistant {
 
 #[derive(Default)]
 struct Turn {
+    kind: TurnKind,
     question: String,
     profile: String,
     reply: String,
     error: Option<String>,
     command: Option<ProposedCommand>,
+    dismissed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TurnKind {
+    #[default]
+    Ask,
+    Suggest,
 }
 
 struct ProposedCommand {
     text: String,
     block: Range<usize>,
+    explanation: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct TerminalSuggestion<'a> {
+    pub index: usize,
+    pub kind: TurnKind,
+    pub command: &'a str,
+    pub explanation: Option<&'a str>,
 }
 
 impl Turn {
-    fn show(&self, ui: &mut Ui) {
-        ui.add(Label::new(RichText::new(&self.question).strong()).wrap());
-        ui.label(RichText::new(&self.profile).small().color(theme::ACCENT));
-        let prose = |ui: &mut Ui, text: &str| {
-            let text = text.trim_matches(['\r', '\n']);
-            if !text.is_empty() {
-                ui.add(Label::new(text).wrap().selectable(true));
-            }
+    fn show(&self, ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
+        let title = match self.kind {
+            TurnKind::Ask => &self.question,
+            TurnKind::Suggest => "AI suggestion",
         };
+        theme::bold_heading(ui, RichText::new(title).size(16.));
+        ui.label(
+            RichText::new(&self.profile)
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
         if let Some(command) = &self.command {
             prose(ui, &self.reply[..command.block.start]);
-            Frame::new()
-                .fill(theme::CHROME)
-                .stroke((1., theme::BORDER))
-                .corner_radius(5)
-                .inner_margin(8)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Proposed command")
-                            .small()
-                            .color(theme::ACCENT),
-                    );
-                    ui.add(
-                        Label::new(RichText::new(&command.text).monospace())
-                            .wrap()
-                            .selectable(true),
-                    );
-                });
-            prose(ui, &self.reply[command.block.end..]);
+            ui.label(
+                RichText::new("Proposed command")
+                    .small()
+                    .color(theme::ACCENT_AI),
+            );
+            code_block(ui, &command.text);
+            actions(ui);
+            reply_text(ui, &self.reply[command.block.end..]);
         } else {
-            prose(ui, &self.reply);
-        }
-        if let Some(err) = &self.error {
-            ui.colored_label(ERROR, err);
+            reply_text(ui, &self.reply);
+            if let Some(err) = &self.error {
+                ui.colored_label(theme::STATUS_ERR, err);
+            }
+            actions(ui);
         }
     }
 }
 
+fn prose(ui: &mut Ui, text: &str) {
+    let text = text.trim_matches(['\r', '\n']);
+    if !text.is_empty() {
+        ui.add(Label::new(text).wrap().selectable(true));
+    }
+}
+
+fn reply_text(ui: &mut Ui, mut text: &str) {
+    while let Some(fence) = first_fence(text) {
+        prose(ui, &text[..fence.block.start]);
+        code_block(ui, text[fence.body].trim_end_matches(['\r', '\n']));
+        text = &text[fence.block.end..];
+    }
+    prose(ui, text);
+}
+
+fn code_block(ui: &mut Ui, code: &str) {
+    let mut job = egui::text::LayoutJob::default();
+    let font = TextStyle::Monospace.resolve(ui.style());
+    for line in code.split_inclusive('\n') {
+        let color = match line.trim_start().as_bytes().first() {
+            Some(b'+') => theme::STATUS_OK,
+            Some(b'-') => theme::STATUS_ERR,
+            _ => theme::TEXT_PRIMARY,
+        };
+        job.append(line, 0., egui::TextFormat::simple(font.clone(), color));
+    }
+    Frame::new()
+        .fill(theme::BG_TERMINAL)
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(8)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(job).wrap().selectable(true));
+        });
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Ask,
+    Suggest,
     Cancel,
     Settings,
     Discuss(usize),
     Run,
     Insert,
+    Dismiss,
 }
 
 impl Assistant {
-    pub fn start(&mut self, question: String, profile: String) {
-        self.prompt.clear();
+    pub fn start(&mut self, kind: TurnKind, question: String, profile: String) {
+        if kind == TurnKind::Ask {
+            self.prompt.clear();
+        }
         self.notice = None;
         self.current = Some(Turn {
+            kind,
             question,
             profile,
             ..Default::default()
@@ -106,14 +157,31 @@ impl Assistant {
     }
 
     pub fn latest_command(&self) -> Option<&str> {
-        Some(&self.history.last()?.command.as_ref()?.text)
+        let turn = self.history.last().filter(|turn| !turn.dismissed)?;
+        Some(&turn.command.as_ref()?.text)
     }
 
-    pub fn terminal_suggestion(&self) -> Option<&str> {
-        if self.current.is_some() {
-            None
-        } else {
-            self.latest_command()
+    pub fn is_idle(&self) -> bool {
+        self.current.is_none()
+    }
+
+    pub fn terminal_suggestion(&self) -> Option<TerminalSuggestion<'_>> {
+        let turn = self.history.last()?;
+        if !self.is_idle() || turn.dismissed {
+            return None;
+        }
+        let command = turn.command.as_ref()?;
+        Some(TerminalSuggestion {
+            index: self.history.len() - 1,
+            kind: turn.kind,
+            command: &command.text,
+            explanation: command.explanation.as_deref(),
+        })
+    }
+
+    pub fn dismiss(&mut self) {
+        if let Some(turn) = self.history.last_mut() {
+            turn.dismissed = true;
         }
     }
 
@@ -131,21 +199,56 @@ impl Assistant {
                 turn.question, turn.reply
             )
         };
+        self.focus_composer();
+    }
+
+    pub fn focus_composer(&mut self) {
         self.focus_prompt = true;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, config: &mut Config, bracketed: bool) -> Option<Action> {
+    fn turn_actions(&self, ui: &mut Ui, index: usize, bracketed: bool) -> Option<Action> {
+        let turn = self.history.get(index)?;
+        ui.horizontal_wrapped(|ui| {
+            let mut action = None;
+            if index + 1 == self.history.len()
+                && let Some(command) = &turn.command
+            {
+                if !turn.dismissed {
+                    action = command_buttons(ui, &command.text, bracketed);
+                }
+                if ui.add(action_button("Copy")).clicked() {
+                    ui.ctx().copy_text(command.text.clone());
+                }
+            }
+            if ui.add(action_button("Discuss")).clicked() {
+                action = Some(Action::Discuss(index));
+            }
+            action
+        })
+        .inner
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        config: Option<&mut Config>,
+        bracketed: bool,
+    ) -> Option<Action> {
         let mut action = None;
         let busy = self.current.is_some();
+        let loaded = config.is_some();
         ui.horizontal(|ui| {
-            ui.heading(
+            let (mark, _) = ui.allocate_exact_size(egui::vec2(3., 16.), egui::Sense::hover());
+            ui.painter().rect_filled(mark, 2, theme::ACCENT_AI);
+            theme::bold_heading(
+                ui,
                 RichText::new("AI ASSISTANT")
                     .size(15.)
-                    .strong()
                     .extra_letter_spacing(1.),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if settings_button(ui).clicked() {
+                ui.spacing_mut().button_padding = egui::vec2(6., 3.);
+                if ui.add_enabled(loaded, settings_button).clicked() {
                     action = Some(Action::Settings);
                 }
                 if ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
@@ -153,16 +256,30 @@ impl Assistant {
                 }
             });
         });
-        ui.add_space(5.);
-        egui::ComboBox::from_id_salt("active-profile")
-            .selected_text(RichText::new(&config.active).color(theme::ACCENT))
-            .width(ui.available_width())
-            .truncate()
-            .show_ui(ui, |ui| {
-                for p in &config.profiles {
-                    ui.selectable_value(&mut config.active, p.name.clone(), &p.name);
+        if let Some(config) = config {
+            ui.scope(|ui| {
+                ui.set_max_width(170.);
+                ui.spacing_mut().button_padding = egui::vec2(8., 3.);
+                let widgets = &mut ui.visuals_mut().widgets;
+                for state in [
+                    &mut widgets.inactive,
+                    &mut widgets.hovered,
+                    &mut widgets.active,
+                    &mut widgets.open,
+                ] {
+                    state.corner_radius = theme::BADGE_RADIUS;
                 }
+                egui::ComboBox::from_id_salt("active-profile")
+                    .selected_text(RichText::new(&config.active).size(12.))
+                    .width(96.)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for p in &config.profiles {
+                            ui.selectable_value(&mut config.active, p.name.clone(), &p.name);
+                        }
+                    });
             });
+        }
         ui.separator();
 
         egui::Panel::bottom("composer")
@@ -170,9 +287,9 @@ impl Assistant {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::CHROME)
-                    .stroke((1., theme::BORDER))
-                    .corner_radius(8)
+                    .fill(theme::BG_TERMINAL)
+                    .stroke((1., theme::BORDER_SUBTLE))
+                    .corner_radius(theme::CARD_RADIUS)
                     .inner_margin(8),
             )
             .show(ui, |ui| {
@@ -181,84 +298,96 @@ impl Assistant {
                     .max_height(ui.text_style_height(&egui::TextStyle::Body) * 3. + 8.)
                     .min_scrolled_height(0.)
                     .show(ui, |ui| {
+                        let id = ui.make_persistent_id("composer-edit");
+                        if ui.is_enabled() && std::mem::take(&mut self.focus_prompt) {
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
                         ui.add(
                             egui::TextEdit::multiline(&mut self.prompt)
+                                .id(id)
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY)
                                 .margin(4)
-                                .hint_text("Ask AI about this session…"),
+                                .hint_text("Ask AI about this session (Ctrl+K)..."),
                         )
                     })
                     .inner;
-                if std::mem::take(&mut self.focus_prompt) {
-                    edit.request_focus();
-                }
                 let submit = ui.is_enabled()
                     && edit.has_focus()
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
                 ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ready = !busy && !self.prompt.trim().is_empty();
-                        let send = action_button("Send").fill(theme::ACCENT_FILL);
-                        if ui.add_enabled(ready, send).clicked() || (ready && submit) {
-                            action = Some(Action::Ask);
-                        }
-                        if busy {
-                            ui.spinner();
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            let ready = loaded && !busy && !self.prompt.trim().is_empty();
+                            let send = action_button("Send").stroke((1., theme::ACCENT_AI));
+                            if ui.add_enabled(ready, send).clicked() || (ready && submit) {
+                                action = Some(Action::Ask);
+                            }
                             if ui
-                                .add_enabled(!self.canceling, action_button("Cancel"))
+                                .add_enabled(loaded && !busy, action_button("Suggest"))
                                 .clicked()
                             {
-                                action = Some(Action::Cancel);
+                                action = Some(Action::Suggest);
                             }
-                        }
-                    })
+                            if busy {
+                                ui.spinner();
+                                if ui
+                                    .add_enabled(!self.canceling, action_button("Cancel"))
+                                    .clicked()
+                                {
+                                    action = Some(Action::Cancel);
+                                }
+                            }
+                        },
+                    )
                 });
             });
 
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
             .show(ui, |ui| {
+                if self.history.is_empty() && !busy {
+                    ui.label("Ask for a next step from the live terminal screen.");
+                    if ui.add_enabled(loaded, action_button("Suggest")).clicked() {
+                        action = Some(Action::Suggest);
+                    }
+                }
                 for (index, turn) in self.history.iter().chain(&self.current).enumerate() {
+                    let (fill, border) = match turn.kind {
+                        TurnKind::Ask => (theme::BG_CARD, theme::BORDER_SUBTLE),
+                        TurnKind::Suggest => (theme::SUGGESTION_FILL, theme::ACCENT_AI),
+                    };
                     Frame::new()
-                        .fill(theme::SURFACE)
-                        .stroke((1., theme::BORDER))
-                        .corner_radius(8)
-                        .inner_margin(10)
+                        .fill(fill)
+                        .stroke((1., border))
+                        .corner_radius(theme::CARD_RADIUS)
+                        .inner_margin(12)
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            turn.show(ui);
-                            if index < self.history.len() {
-                                ui.horizontal_wrapped(|ui| {
-                                    if index + 1 == self.history.len()
-                                        && let Some(command) = &turn.command
-                                        && let Some(clicked) =
-                                            command_buttons(ui, &command.text, bracketed)
-                                    {
-                                        action = Some(clicked);
-                                    }
-                                    if ui.add(action_button("Discuss")).clicked() {
-                                        action = Some(Action::Discuss(index));
-                                    }
-                                });
-                            }
+                            turn.show(ui, |ui| {
+                                if let Some(clicked) = self.turn_actions(ui, index, bracketed) {
+                                    action = Some(clicked);
+                                }
+                            });
                         });
                 }
                 if let Some(notice) = &self.notice {
-                    ui.colored_label(ERROR, notice);
+                    ui.colored_label(theme::STATUS_ERR, notice);
                 }
             });
         action
     }
 }
 
+pub fn can_insert(command: &str, bracketed: bool) -> bool {
+    bracketed || !command.contains('\n')
+}
+
 pub(super) fn command_buttons(ui: &mut Ui, command: &str, bracketed: bool) -> Option<Action> {
-    let run = ui.add(action_button("Run").fill(theme::ACCENT_FILL));
+    let run = ui.add(action_button("Run"));
     let insert = ui
-        .add_enabled(
-            !command.contains('\n') || bracketed,
-            action_button("Insert"),
-        )
+        .add_enabled(can_insert(command, bracketed), action_button("Insert"))
         .on_disabled_hover_text("Enable bracketed paste to insert multiple lines for editing");
     if run.clicked_by(egui::PointerButton::Primary) {
         Some(Action::Run)
@@ -270,7 +399,7 @@ pub(super) fn command_buttons(ui: &mut Ui, command: &str, bracketed: bool) -> Op
 }
 
 fn action_button(label: &str) -> Button<'_> {
-    Button::new(label).min_size(egui::vec2(52., 24.))
+    Button::new(label).corner_radius(egui::CornerRadius::same(14))
 }
 
 // Paint the gear so its appearance is independent of installed symbol fonts.
@@ -289,8 +418,14 @@ fn settings_button(ui: &mut Ui) -> egui::Response {
     response.on_hover_text("Profile settings")
 }
 
-// Offer only a complete fenced block. Preserve shell quoting, indentation and line breaks.
-fn first_command(reply: &str) -> Option<ProposedCommand> {
+struct Fence {
+    block: Range<usize>,
+    body: Range<usize>,
+    closed: bool,
+}
+
+// An open fence can already be typeset while the reply is streaming.
+fn first_fence(reply: &str) -> Option<Fence> {
     let mut offset = 0;
     let mut lines = reply.split_inclusive('\n').map(|line| {
         let start = offset;
@@ -304,16 +439,43 @@ fn first_command(reply: &str) -> Option<ProposedCommand> {
     for (pos, line) in lines {
         let marker = line.trim();
         if marker.len() >= fence.len() && marker.bytes().all(|b| b == b'`') {
-            let body = reply[body_start..pos].replace("\r\n", "\n");
-            let cmd = body.trim_matches('\n');
-            return (!cmd.trim().is_empty() && cmd.chars().all(|c| !c.is_control() || c == '\n'))
-                .then(|| ProposedCommand {
-                    text: cmd.to_owned(),
-                    block: start..pos + line.len(),
-                });
+            return Some(Fence {
+                block: start..pos + line.len(),
+                body: body_start..pos,
+                closed: true,
+            });
         }
     }
-    None
+    Some(Fence {
+        block: start..reply.len(),
+        body: body_start..reply.len(),
+        closed: false,
+    })
+}
+
+// Offer only a complete fenced block. Preserve shell quoting, indentation and line breaks.
+fn first_command(reply: &str) -> Option<ProposedCommand> {
+    let fence = first_fence(reply).filter(|f| f.closed)?;
+    let body = reply[fence.body].replace("\r\n", "\n");
+    let cmd = body.trim_matches('\n');
+    (!cmd.trim().is_empty() && cmd.chars().all(|c| !c.is_control() || c == '\n')).then(|| {
+        ProposedCommand {
+            text: cmd.to_owned(),
+            explanation: first_prose_line(reply).map(str::to_owned),
+            block: fence.block,
+        }
+    })
+}
+
+fn first_prose_line(mut reply: &str) -> Option<&str> {
+    loop {
+        reply = reply.trim_start();
+        let line = reply.lines().next()?.trim_end();
+        if !line.starts_with("```") {
+            return Some(line);
+        }
+        reply = &reply[first_fence(reply)?.block.end..];
+    }
 }
 
 #[cfg(test)]
@@ -323,18 +485,18 @@ mod tests {
     #[test]
     fn finished_turns_keep_their_own_answers_and_only_the_latest_offers_actions() {
         let mut assistant = Assistant::default();
-        assistant.start("first".into(), "local".into());
+        assistant.start(TurnKind::Ask, "first".into(), "local".into());
         assistant.push_token("```sh\npwd\n```");
         assistant.finish(None);
-        assert_eq!(assistant.terminal_suggestion(), Some("pwd"));
-        assistant.start("second".into(), "codex".into());
+        assert_eq!(assistant.terminal_suggestion().unwrap().command, "pwd");
+        assistant.start(TurnKind::Ask, "second".into(), "codex".into());
         assistant.push_token("partial");
         assert_eq!(assistant.latest_command(), Some("pwd"));
-        assert_eq!(assistant.terminal_suggestion(), None);
+        assert!(assistant.terminal_suggestion().is_none());
         assistant.canceling = true;
         assistant.finish(None);
         assert_eq!(assistant.latest_command(), None);
-        assistant.start("third".into(), "codex".into());
+        assistant.start(TurnKind::Ask, "third".into(), "codex".into());
         assistant.finish(Some("offline".into()));
 
         assert_eq!(assistant.history.len(), 3);
@@ -348,6 +510,33 @@ mod tests {
     }
 
     #[test]
+    fn dismiss_retires_only_the_command_offer_and_keeps_the_turn() {
+        let mut assistant = Assistant::default();
+        let reply = "```sh\npwd\n```\n\nShow the working directory.\nAnother line.";
+        assistant.start(TurnKind::Suggest, "next step".into(), "local".into());
+        assistant.push_token(reply);
+        assistant.finish(None);
+        let card = assistant.terminal_suggestion().unwrap();
+        assert_eq!(card.kind, TurnKind::Suggest);
+        assert_eq!(card.explanation, Some("Show the working directory."));
+        assistant.dismiss();
+        assert!(assistant.terminal_suggestion().is_none());
+        assert!(assistant.latest_command().is_none());
+        assert_eq!(assistant.history.len(), 1);
+        assert_eq!(assistant.history[0].reply, reply);
+        assistant.discuss(0);
+        assert!(assistant.prompt.contains("pwd"));
+
+        assistant.start(TurnKind::Suggest, "next step".into(), "local".into());
+        assistant.push_token("List the files.\n```sh\nls\n```");
+        assistant.finish(None);
+        let card = assistant.terminal_suggestion().unwrap();
+        assert_eq!(card.command, "ls");
+        assert_eq!(card.explanation, Some("List the files."));
+        assert_eq!(assistant.history.len(), 2);
+    }
+
+    #[test]
     fn extracts_only_the_first_complete_fenced_command() {
         let reply = "First:\r\n```sh\r\nprintf '%s' 'two words'\r\n```\r\nOr:\n```\npwd\n```";
         let command = first_command(reply).unwrap();
@@ -357,5 +546,18 @@ mod tests {
         assert!(first_command("plain text").is_none());
         assert!(first_command("```bash\npwd").is_none());
         assert!(first_command("```sh\nx\x1b[201~\n```").is_none());
+    }
+
+    #[test]
+    fn a_streaming_fence_is_renderable_before_it_can_be_offered() {
+        let reply = "Review\n````diff\n  +added\n-removed\n```\n";
+        let fence = first_fence(reply).unwrap();
+        assert_eq!(&reply[fence.body], "  +added\n-removed\n```\n");
+        assert!(first_command(reply).is_none());
+        let closed = format!("{reply}````");
+        assert_eq!(
+            first_command(&closed).unwrap().text,
+            "  +added\n-removed\n```"
+        );
     }
 }
