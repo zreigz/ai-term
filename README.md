@@ -2,6 +2,8 @@
 
 ai-term is a desktop terminal with an AI assistant beside your shell. Click the terminal to type, or ask the assistant about shell output. **Send** shares your question and the live terminal screen with the selected provider, even while you are viewing scrollback. The shell works even when the provider is offline.
 
+![ai-term window with a shell tab, status bar, and AI assistant](docs/screenshot.png)
+
 ## Download and run
 
 Choose the archive for your platform under **Assets** on [GitHub Releases](https://github.com/zreigz/ai-term/releases). Each archive contains one executable. To verify a download, compare its SHA-256 hash with the matching entry in the release's `SHA256SUMS`.
