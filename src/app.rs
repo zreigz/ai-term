@@ -421,6 +421,9 @@ impl App {
         if let Some(cwd) = &session.cwd {
             fields.push(format!("CWD: {cwd}"));
         }
+        if let Some(branch) = &session.branch {
+            fields.push(format!("git: {branch}"));
+        }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let status = ui.add(
                 Label::new(
