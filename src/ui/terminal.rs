@@ -58,7 +58,18 @@ impl TerminalView {
         }
         if ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx()) {
             self.handle_pointer(ui, &response, cell, session);
+            let middle_click_pasted = ui.input_mut(|input| {
+                consume_middle_click_paste(
+                    &mut input.events,
+                    rect,
+                    modes.bracketed_paste,
+                    |bytes| {
+                        let _ = self.send_input(session, bytes);
+                    },
+                )
+            });
             if self.focus_next
+                || middle_click_pasted
                 || response.clicked()
                 || response.drag_started_by(PointerButton::Primary)
             {
@@ -147,6 +158,17 @@ impl TerminalView {
             && let (Some(s), Some(pos)) = (&mut self.selection, response.interact_pointer_pos())
         {
             s.head = at(pos);
+        }
+        if response.drag_stopped_by(primary)
+            && let Some(selection) = self.selection
+        {
+            let text = session.terminal.contents_between(selection);
+            if !text.is_empty() {
+                ui.ctx().output_mut(|o| {
+                    o.commands
+                        .push(egui::OutputCommand::TextSelectionSettled(text))
+                });
+            }
         }
         if response.hovered() && !self.alternate_screen {
             self.wheel_remainder += ui.input(|i| {
@@ -240,6 +262,26 @@ pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     } else {
         text.replace('\n', "\r").into_bytes()
     }
+}
+
+fn consume_middle_click_paste(
+    events: &mut Vec<Event>,
+    rect: Rect,
+    bracketed: bool,
+    mut send: impl FnMut(Vec<u8>),
+) -> bool {
+    let before = events.len();
+    events.retain(|event| {
+        if let Event::MiddleClickPaste { pos, text } = event
+            && rect.contains(*pos)
+        {
+            send(paste(text, bracketed));
+            false
+        } else {
+            true
+        }
+    });
+    events.len() != before
 }
 
 enum Input {
@@ -344,6 +386,42 @@ fn resolve(color: Color, default: Color32) -> Color32 {
 mod tests {
     use super::*;
     use egui::Modifiers;
+
+    #[test]
+    fn middle_click_pastes_like_keyboard_paste_only_inside_terminal() {
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80., 24.));
+        let text = "first\nsecond";
+        let clipboard = Event::Paste(text.into());
+        let middle_click = |pos| Event::MiddleClickPaste {
+            pos,
+            text: text.into(),
+        };
+        let outside = middle_click(egui::pos2(90., 12.));
+        for bracketed_paste in [false, true] {
+            let modes = InputModes {
+                application_cursor: false,
+                bracketed_paste,
+                alternate_screen: false,
+            };
+            let Some(Input::Bytes(expected)) = encode(&clipboard, &modes, false) else {
+                panic!("clipboard paste should produce PTY input");
+            };
+            let mut events = vec![
+                outside.clone(),
+                middle_click(rect.center()),
+                clipboard.clone(),
+            ];
+            let mut sent = Vec::new();
+            assert!(consume_middle_click_paste(
+                &mut events,
+                rect,
+                bracketed_paste,
+                |bytes| sent.push(bytes)
+            ));
+            assert_eq!(sent, [expected]);
+            assert_eq!(events, [outside.clone(), clipboard.clone()]);
+        }
+    }
 
     #[test]
     fn raw_clipboard_shortcuts_preserve_unselected_ctrl_c() {
