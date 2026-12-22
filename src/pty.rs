@@ -15,6 +15,7 @@ pub struct Session {
     pub shell_pid: Option<u32>,
     pub tty_name: Option<PathBuf>,
     pub foreground: Option<String>,
+    pub cwd: Option<String>,
     pub status: String,
     events: Receiver<SessionEvent>,
 }
@@ -26,6 +27,8 @@ pub enum SessionEvent {
     },
     #[cfg(target_os = "linux")]
     Foreground(Option<String>),
+    #[cfg(target_os = "linux")]
+    Cwd(Option<String>),
     Stopped(String),
 }
 
@@ -38,6 +41,7 @@ impl Session {
             shell_pid: None,
             tty_name: None,
             foreground: None,
+            cwd: None,
             status: "Starting shell…".into(),
             events,
         }
@@ -53,29 +57,57 @@ impl Session {
                 }
                 #[cfg(target_os = "linux")]
                 SessionEvent::Foreground(command) => self.foreground = command,
+                #[cfg(target_os = "linux")]
+                SessionEvent::Cwd(cwd) => self.cwd = cwd,
                 SessionEvent::Stopped(message) => {
                     self.foreground = None;
+                    self.cwd = None;
                     self.status = message;
                 }
             }
         }
     }
+
+    pub fn start_tab(&self, ctx: egui::Context) -> Session {
+        #[cfg(target_os = "linux")]
+        {
+            let (reply, cwd) = crossbeam_channel::bounded(1);
+            let _ = self.input.try_send(PtyInput::ObserveCwd(reply));
+            // Only the new worker waits. A busy or disconnected source still allows a new shell.
+            start_shell(ctx, self.shell.clone(), move || {
+                cwd.recv_timeout(Duration::from_millis(400))
+                    .ok()
+                    .flatten()
+                    .map(PathBuf::from)
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        start(ctx, None)
+    }
 }
 
-pub fn start(ctx: egui::Context) -> Session {
+pub fn start(ctx: egui::Context, cwd: Option<PathBuf>) -> Session {
     let shell = std::env::var_os("SHELL")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| if cfg!(windows) { "cmd.exe" } else { "bash" }.into());
+    start_shell(ctx, shell.into(), move || cwd)
+}
+
+fn start_shell(
+    ctx: egui::Context,
+    shell: PathBuf,
+    cwd: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+) -> Session {
     let (input, rx) = crossbeam_channel::unbounded();
     let (updates, events) = crossbeam_channel::unbounded();
-    let session = Session::new(PathBuf::from(&shell), input, events);
+    let session = Session::new(shell.clone(), input, events);
     let parser = session.terminal.clone();
     thread::spawn(move || {
         let notify = |msg| {
             let _ = updates.send(msg);
             ctx.request_repaint();
         };
-        if let Err(e) = run(Path::new(&shell), rx, parser, ctx.clone(), &notify) {
+        if let Err(e) = run(&shell, cwd().as_deref(), rx, parser, ctx.clone(), &notify) {
             notify(SessionEvent::Stopped(format!("Terminal error: {e:#}")));
         }
     });
@@ -84,6 +116,7 @@ pub fn start(ctx: egui::Context) -> Session {
 
 fn run(
     shell: &Path,
+    cwd: Option<&Path>,
     rx: Receiver<PtyInput>,
     terminal: Terminal,
     ctx: egui::Context,
@@ -92,12 +125,20 @@ fn run(
     let pair = native_pty_system().openpty(PtySize::default())?;
     let mut reader = pair.master.try_clone_reader()?;
     let mut writer = pair.master.take_writer()?;
-    let mut cmd = CommandBuilder::new(shell);
-    cmd.env("TERM", "xterm-256color");
-    if let Ok(cwd) = std::env::current_dir() {
-        cmd.cwd(cwd);
+    let spawn = |cwd: Option<&Path>| {
+        let mut cmd = CommandBuilder::new(shell);
+        cmd.env("TERM", "xterm-256color");
+        if let Some(cwd) = cwd {
+            cmd.cwd(cwd);
+        }
+        pair.slave.spawn_command(cmd)
+    };
+    let spawn_default = || spawn(std::env::current_dir().ok().as_deref());
+    let mut child = match cwd.filter(|dir| dir.is_dir()) {
+        Some(dir) => spawn(Some(dir)).or_else(|_| spawn_default()),
+        None => spawn_default(),
     }
-    let mut child = pair.slave.spawn_command(cmd).context("Start shell")?;
+    .context("Start shell")?;
     drop(pair.slave);
     let pid = child.process_id();
     #[cfg(unix)]
@@ -123,6 +164,17 @@ fn run(
 
     #[cfg(target_os = "linux")]
     let (mut next_poll, mut foreground) = (std::time::Instant::now(), None);
+    #[cfg(target_os = "linux")]
+    let mut cwd = None;
+    #[cfg(target_os = "linux")]
+    let mut refresh_cwd = || {
+        let observed = pid.and_then(shell_cwd);
+        if observed != cwd {
+            cwd = observed.clone();
+            notify(SessionEvent::Cwd(observed.clone()));
+        }
+        observed
+    };
     let result = loop {
         if let Some(status) = child.try_wait()? {
             notify(SessionEvent::Stopped(format!("Shell exited • {status}")));
@@ -130,6 +182,7 @@ fn run(
         }
         #[cfg(target_os = "linux")]
         if std::time::Instant::now() >= next_poll {
+            refresh_cwd();
             let command = pid.and_then(|pid| foreground_command(&*pair.master, pid));
             if command != foreground {
                 foreground = command.clone();
@@ -147,6 +200,11 @@ fn run(
                 cols,
                 ..PtySize::default()
             }),
+            #[cfg(target_os = "linux")]
+            Ok(PtyInput::ObserveCwd(reply)) => {
+                let _ = reply.try_send(refresh_cwd());
+                Ok(())
+            }
             Err(RecvTimeoutError::Disconnected) => break Ok(()),
             Err(RecvTimeoutError::Timeout) => continue,
         };
@@ -157,6 +215,15 @@ fn run(
     let _ = child.kill();
     let _ = child.wait();
     result
+}
+
+#[cfg(target_os = "linux")]
+fn shell_cwd(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -173,6 +240,71 @@ fn foreground_command(master: &dyn portable_pty::MasterPty, shell_pid: u32) -> O
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Instant, SystemTime};
+
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for the shell");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_cwd(session: &mut Session, expected: Option<&Path>) {
+        wait_for(|| {
+            session.poll();
+            session.cwd.as_deref().map(Path::new) == expected
+        });
+    }
+
+    #[test]
+    fn observes_cd_and_refreshes_the_directory_when_opening_a_tab() {
+        let timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ai-term-{}-{}",
+            std::process::id(),
+            timestamp.as_nanos()
+        ));
+        let subdir = root.join("sub dir");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+        std::fs::create_dir(root.join(OsStr::from_bytes(b"bad-\xff"))).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut source = start_shell(ctx.clone(), "/bin/sh".into(), {
+            let root = root.clone();
+            move || Some(root)
+        });
+        wait_for_cwd(&mut source, Some(&root));
+        source
+            .input
+            .send(PtyInput::Bytes(b"cd 'sub dir'\r".to_vec()))
+            .unwrap();
+        wait_for_cwd(&mut source, Some(&subdir));
+
+        // The shell has completed cd, but the GUI still has the previous observation.
+        source
+            .input
+            .send(PtyInput::Bytes(b"cd ..\r".to_vec()))
+            .unwrap();
+        let pid = source.shell_pid.unwrap();
+        wait_for(|| shell_cwd(pid).as_deref() == root.to_str());
+        let mut tab = source.start_tab(ctx.clone());
+        wait_for_cwd(&mut tab, Some(&root));
+
+        source
+            .input
+            .send(PtyInput::Bytes(b"cd bad-*\r".to_vec()))
+            .unwrap();
+        wait_for_cwd(&mut source, None);
+        let mut fallback = source.start_tab(ctx);
+        wait_for_cwd(&mut fallback, Some(&std::env::current_dir().unwrap()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_foreground_job_sets_and_clears_the_pty_title() {
@@ -181,6 +313,7 @@ mod tests {
         let worker = thread::spawn(move || {
             run(
                 Path::new("/bin/sh"),
+                None,
                 rx,
                 Terminal::new(),
                 egui::Context::default(),
@@ -189,7 +322,12 @@ mod tests {
                 },
             )
         });
-        let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let next = || loop {
+            let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+            if !matches!(event, SessionEvent::Cwd(_)) {
+                break event;
+            }
+        };
         assert!(matches!(
             next(),
             SessionEvent::Connected {

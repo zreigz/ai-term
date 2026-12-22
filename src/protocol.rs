@@ -2,7 +2,12 @@ use serde::{Deserialize, Serialize};
 
 pub enum PtyInput {
     Bytes(Vec<u8>),
-    Resize { rows: u16, cols: u16 },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    #[cfg(target_os = "linux")]
+    ObserveCwd(crossbeam_channel::Sender<Option<String>>),
 }
 
 pub enum AiCommand {
