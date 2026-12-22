@@ -48,6 +48,7 @@ Open the gear in the assistant and click **Test connection** to try a short chat
 ## Using the terminal
 
 - Open an independent shell tab with **+** or **Ctrl+Shift+T**. Click **×** to close a tab or press **Ctrl+Shift+W** to close the active one. **Ctrl+PageDown** and **Ctrl+PageUp** cycle forward and backward. Closing the last tab opens a fresh shell.
+- Tabs show the shell name. On Linux, a tab also shows the foreground command when the PTY and `/proc` report it.
 - Scroll the wheel over the terminal to review up to 2,000 lines of output. **Shift+PageUp** and **Shift+PageDown** move one screen at a time. Typing or pasting returns to the live screen. Full-screen programs such as vim keep their own scrolling controls.
 - Drag across cells to select text. **Ctrl+Shift+C** or **Ctrl+C** copies the selection. With the selection cleared, **Ctrl+C** interrupts the foreground program. Click the terminal to clear the selection.
 - Paste with **Ctrl+Shift+V**. On Linux, finishing a drag puts the selected text on the PRIMARY selection. Middle-click in the terminal to paste PRIMARY. On macOS, **Cmd+C** and **Cmd+V** also copy and paste.
@@ -55,7 +56,8 @@ Open the gear in the assistant and click **Test connection** to try a short chat
 ## Using the assistant
 
 - Click **Send** to ask a question or **Cancel** to stop the response. Earlier turns, including partial replies and errors, stay in the panel for this session. **Clear** removes them when the assistant is idle.
-- The latest completed turn can offer a proposed command. **Insert** pastes it for editing. **Run** sends it with Enter. Commands reach your shell only when you choose one of these actions. Inserting a multiline command requires a shell with bracketed paste enabled.
+- The latest completed turn can offer a proposed command. Click **Insert** to paste it for editing or **Run** to send it with Enter. Both actions target the active tab and are also available at the bottom of its terminal while the assistant is idle. Inserting a multiline command requires a shell with bracketed paste enabled.
+- Click **Discuss** on a completed turn to draft a follow-up about its command or reply. You can edit the question before clicking **Send**.
 - Use the profile dropdown or **Ctrl+Shift+M** to switch profiles for the session. In the gear menu, **Save** writes all profiles and makes the selected profile the default for the next launch.
 - To use an installed Codex CLI, open the gear, click **Add Codex**, then **Save**. The preset runs an ephemeral Codex request with a read-only sandbox.
 
@@ -94,7 +96,7 @@ cargo run --release --locked
 
 The executable is in `target/release/`. If a Homebrew `pkg-config` on Linux cannot find the apt-installed xkbcommon, set `PKG_CONFIG=/usr/bin/pkg-config` in the build environment.
 
-On Linux and macOS, run `make` to build or refresh the release binary. Then run `sudo make install` to build and install it in `/usr/local/bin`, or `make install PREFIX="$HOME/.local"` to install it in `~/.local/bin`. To remove it, run `make uninstall` with the same prefix and permissions. For a staged install, set `DESTDIR`, for example `make install DESTDIR="$PWD/stage"`.
+On Linux and macOS, run `make` to build or refresh the release binary. Run `make install` to build and install it in `~/.local/bin` and `make uninstall` to remove it. For a system-wide install, use an explicit prefix and elevated permissions, for example `sudo make install PREFIX=/usr/local`. To remove that installation, run `sudo make uninstall PREFIX=/usr/local`. For a staged install, set `DESTDIR`, for example `make install DESTDIR="$PWD/stage"`.
 
 ## Development
 

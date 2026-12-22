@@ -66,6 +66,7 @@ impl App {
         use assistant::Action;
         match action {
             Action::Settings => self.settings = Some(Settings::new(&self.config)),
+            Action::Discuss(index) => self.assistant.discuss(index),
             Action::Ask => {
                 let Some(profile) = self
                     .config
@@ -169,31 +170,26 @@ impl App {
     fn tab_strip(&mut self, ui: &mut Ui) {
         let mut select = None;
         let mut close = None;
-        if ui
-            .add(Button::new(RichText::new("+").size(17.)).min_size(egui::vec2(26., 26.)))
-            .on_hover_text("New shell tab (Ctrl+Shift+T)")
-            .clicked()
-        {
-            self.tabs.open(pty::start(ui.ctx().clone()));
-        }
         egui::ScrollArea::horizontal().show(ui, |ui| {
             for (index, tab) in self.tabs.entries.iter().enumerate() {
                 let active = index == self.tabs.active_index;
+                let label = tab.label();
                 let fill = if active {
                     theme::ACCENT_FILL
                 } else {
                     theme::SURFACE
                 };
                 let ink = if active { theme::TEXT } else { theme::MUTED };
-                let buttons = ui.push_id(&tab.label, |ui| {
+                let buttons = ui.push_id(tab.id, |ui| {
                     Frame::new()
                         .fill(fill)
                         .corner_radius(6)
                         .inner_margin(Margin::symmetric(5, 2))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 2.;
-                            let name = Button::new(RichText::new(&tab.label).color(ink))
+                            let name = Button::new(RichText::new(&label).color(ink))
                                 .selected(active)
+                                .wrap_mode(egui::TextWrapMode::Extend)
                                 .frame_when_inactive(false);
                             if ui.add(name).clicked() {
                                 select = Some(index);
@@ -202,7 +198,7 @@ impl App {
                                 .frame_when_inactive(false);
                             if ui
                                 .add(cross)
-                                .on_hover_text(format!("Close {}", tab.label))
+                                .on_hover_text(format!("Close {label}"))
                                 .clicked()
                             {
                                 close = Some(index);
@@ -212,6 +208,13 @@ impl App {
                 if active && tab.terminal.focus_next {
                     buttons.response.scroll_to_me(None);
                 }
+            }
+            if ui
+                .add(Button::new(RichText::new("+").size(17.)).min_size(egui::vec2(26., 26.)))
+                .on_hover_text("New shell tab (Ctrl+Shift+T)")
+                .clicked()
+            {
+                self.tabs.open(pty::start(ui.ctx().clone()));
             }
         });
         if let Some(index) = select {
@@ -226,27 +229,32 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(profile) = self
-                .config
-                .profiles
-                .iter()
-                .find(|p| p.name == self.config.active)
+            if !self.loading
+                && let Some(profile) = self
+                    .config
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == self.config.active)
             {
-                let badge = match &profile.backend {
-                    Backend::Cli(_) => "CLI",
-                    Backend::GenAi(g) if g.is_local => "Local",
-                    Backend::GenAi(_) => "Cloud",
+                let (kind, detail) = match &profile.backend {
+                    Backend::Cli(cli) => ("CLI", &cli.command),
+                    Backend::GenAi(g) if g.is_local => ("Local", &g.model),
+                    Backend::GenAi(g) => ("Cloud", &g.model),
                 };
+                let badge = format!("{kind} · {detail}");
+                let max_width = ui.available_width() / 3.;
                 Frame::new()
                     .fill(theme::SURFACE)
                     .stroke((1., theme::BORDER))
                     .corner_radius(12)
                     .inner_margin(Margin::symmetric(10, 4))
                     .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width() / 3.);
-                        ui.label(RichText::new(badge).small().strong().color(theme::ACCENT));
-                        ui.separator();
-                        ui.add(Label::new(RichText::new(&profile.name).strong()).truncate());
+                        ui.set_max_width(max_width);
+                        ui.add(
+                            Label::new(RichText::new(&badge).strong().color(theme::ACCENT))
+                                .truncate(),
+                        )
+                        .on_hover_text(&badge);
                     });
             }
             if self.settings.is_some() {
@@ -262,18 +270,6 @@ impl App {
         let tab = self.tabs.active();
         let (rows, cols) = tab.terminal.size;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.scope(|ui| {
-                ui.set_max_width(ui.available_width() / 3.);
-                ui.add(
-                    Label::new(
-                        RichText::new(&self.config.active)
-                            .small()
-                            .color(theme::ACCENT),
-                    )
-                    .truncate(),
-                );
-            });
-            ui.separator();
             ui.label(
                 RichText::new(format!("{cols}×{rows}"))
                     .small()
@@ -282,7 +278,22 @@ impl App {
             )
             .on_hover_text("Columns × rows");
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(Label::new(RichText::new(&tab.status).small()).truncate());
+                let status =
+                    ui.add(Label::new(RichText::new(&tab.session.status).small()).truncate());
+                if let Some(pid) = tab.session.shell_pid {
+                    status.on_hover_text(format!("Shell PID {pid}"));
+                }
+                if let Some(tty) = &tab.session.tty_name {
+                    ui.separator();
+                    ui.add(
+                        Label::new(
+                            RichText::new(tty.to_string_lossy())
+                                .small()
+                                .color(theme::MUTED),
+                        )
+                        .truncate(),
+                    );
+                }
             });
         });
     }
@@ -331,9 +342,7 @@ fn take_tab_shortcuts(events: &mut Vec<egui::Event>) -> Vec<TabShortcut> {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         for tab in &mut self.tabs.entries {
-            while let Ok(status) = tab.session.status.try_recv() {
-                tab.status = status;
-            }
+            tab.session.poll();
         }
         while let Ok(result) = self.configs.try_recv() {
             self.loading = false;
@@ -438,7 +447,16 @@ impl eframe::App for App {
                     ui.disable();
                 }
                 let tab = self.tabs.active_mut();
-                ui.push_id(&tab.label, |ui| tab.terminal.show(ui, &tab.session));
+                let suggestion = self
+                    .assistant
+                    .terminal_suggestion()
+                    .filter(|_| self.settings.is_none());
+                let action = ui
+                    .push_id(tab.id, |ui| tab.terminal.show(ui, &tab.session, suggestion))
+                    .inner;
+                if let Some(action) = action {
+                    self.assistant_action(action);
+                }
             });
         if let Some(s) = &mut self.settings
             && let Some(action) = s.show(ui.ctx(), self.diagnostic_busy)
@@ -452,6 +470,46 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers};
+
+    #[test]
+    fn discuss_only_fills_the_composer_for_the_selected_turn() {
+        let (input, shell) = crossbeam_channel::unbounded();
+        let (ai, mut chat) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App {
+            tabs: Tabs::new(pty::Session::new(
+                "bash".into(),
+                input,
+                crossbeam_channel::never(),
+            )),
+            ai,
+            events: crossbeam_channel::never(),
+            assistant: Assistant::default(),
+            config: Config::default(),
+            loading: false,
+            saves: crossbeam_channel::unbounded().0,
+            configs: crossbeam_channel::never(),
+            settings: None,
+            diagnostic_busy: false,
+        };
+        for reply in ["The directory is empty.", "```sh\npwd\n```"] {
+            app.assistant.start("Where am I?".into(), "test".into());
+            app.assistant.push_token(reply);
+            app.assistant.finish(None);
+        }
+        for (index, expected) in [(0, "The directory is empty."), (1, "pwd")] {
+            app.assistant_action(assistant::Action::Discuss(index));
+            assert!(app.assistant.prompt.contains(expected));
+            assert!(matches!(
+                shell.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                chat.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            assert_eq!(app.assistant.terminal_suggestion(), Some("pwd"));
+        }
+    }
 
     #[test]
     fn tab_shortcuts_are_consumed_in_order_and_leave_shell_keys_alone() {

@@ -1,10 +1,30 @@
 use crate::{pty::Session, ui::terminal::TerminalView};
 
 pub struct Tab {
-    pub label: String,
+    pub id: usize,
     pub session: Session,
     pub terminal: TerminalView,
-    pub status: String,
+}
+
+impl Tab {
+    pub fn label(&self) -> String {
+        let mut label = self
+            .session
+            .shell
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .filter(|name| !name.chars().any(char::is_control))
+            .map_or_else(|| format!("Shell {}", self.id), |name| name.into_owned());
+        if let Some(command) = &self.session.foreground {
+            label.push_str(": ");
+            label.push_str(command);
+        }
+        const LIMIT: usize = 24;
+        if label.chars().count() > LIMIT {
+            label = label.chars().take(LIMIT - 1).chain(['…']).collect();
+        }
+        label
+    }
 }
 
 pub struct Tabs {
@@ -36,10 +56,9 @@ impl Tabs {
         self.last_number += 1;
         self.active_index = self.entries.len();
         self.entries.push(Tab {
-            label: format!("Shell {}", self.last_number),
+            id: self.last_number,
             session,
             terminal: TerminalView::default(),
-            status: "Starting shell…".into(),
         });
     }
 
@@ -75,26 +94,35 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::term::Terminal;
     use crossbeam_channel::{TryRecvError, unbounded};
 
     fn session() -> Session {
-        Session {
-            input: unbounded().0,
-            status: unbounded().1,
-            terminal: Terminal::new(),
-        }
+        Session::new(Default::default(), unbounded().0, unbounded().1)
     }
 
     #[test]
-    fn opening_tabs_assigns_increasing_labels_even_after_a_close() {
+    fn labels_use_the_shell_basename_and_observed_foreground_command() {
         let mut tabs = Tabs::new(session());
-        assert_eq!(tabs.active().label, "Shell 1");
+        let tab = tabs.active_mut();
+        tab.session.shell = std::path::Path::new("bin").join("bash");
+        assert_eq!(tab.label(), "bash");
+        tab.session.foreground = Some("cargo".into());
+        assert_eq!(tab.label(), "bash: cargo");
+        tab.session.foreground = Some("界".repeat(25));
+        assert_eq!(tab.label(), format!("bash: {}…", "界".repeat(17)));
+        tab.session.foreground = None;
+        assert_eq!(tab.label(), "bash");
+    }
+
+    #[test]
+    fn unavailable_shell_names_get_increasing_fallback_labels() {
+        let mut tabs = Tabs::new(session());
+        assert_eq!(tabs.active().label(), "Shell 1");
         tabs.open(session());
-        assert_eq!(tabs.active().label, "Shell 2");
+        assert_eq!(tabs.active().label(), "Shell 2");
         tabs.close(1, || panic!("the first shell is still open"));
         tabs.open(session());
-        assert_eq!(tabs.active().label, "Shell 3");
+        assert_eq!(tabs.active().label(), "Shell 3");
     }
 
     #[test]
@@ -111,21 +139,23 @@ mod tests {
         );
         tabs.select(1);
         tabs.close(1, || panic!("other tabs are open"));
-        assert_eq!(tabs.active().label, "Shell 4");
+        assert_eq!(tabs.active().label(), "Shell 4");
         tabs.close(1, || panic!("the first shell is still open"));
-        assert_eq!(tabs.active().label, "Shell 1");
+        assert_eq!(tabs.active().label(), "Shell 1");
     }
 
     #[test]
     fn closing_the_last_tab_disconnects_it_and_requests_a_replacement() {
         let (input, writer) = unbounded();
-        let mut tabs = Tabs::new(Session { input, ..session() });
+        let mut initial = session();
+        initial.input = input;
+        let mut tabs = Tabs::new(initial);
         tabs.close(0, || {
             assert!(matches!(writer.try_recv(), Err(TryRecvError::Disconnected)));
             session()
         });
         assert_eq!(tabs.entries.len(), 1);
-        assert_eq!(tabs.active().label, "Shell 2");
+        assert_eq!(tabs.active().label(), "Shell 2");
     }
 
     #[test]
@@ -133,16 +163,16 @@ mod tests {
         let mut tabs = Tabs::new(session());
         tabs.previous();
         tabs.next();
-        assert_eq!(tabs.active().label, "Shell 1");
+        assert_eq!(tabs.active().label(), "Shell 1");
         tabs.open(session());
         tabs.open(session());
         tabs.next();
-        assert_eq!(tabs.active().label, "Shell 1");
+        assert_eq!(tabs.active().label(), "Shell 1");
         tabs.previous();
-        assert_eq!(tabs.active().label, "Shell 3");
+        assert_eq!(tabs.active().label(), "Shell 3");
         tabs.previous();
-        assert_eq!(tabs.active().label, "Shell 2");
+        assert_eq!(tabs.active().label(), "Shell 2");
         tabs.next();
-        assert_eq!(tabs.active().label, "Shell 3");
+        assert_eq!(tabs.active().label(), "Shell 3");
     }
 }

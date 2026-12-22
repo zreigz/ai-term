@@ -1,6 +1,7 @@
 use crate::protocol::PtyInput;
 use crate::pty::Session;
 use crate::term::{Color, INITIAL_SIZE, InputModes, Selection};
+use crate::{theme, ui::assistant};
 use eframe::egui::{
     self, Align2, Color32, Event, FontId, Key, PointerButton, Rect, Response, Sense, Ui, Vec2,
 };
@@ -30,7 +31,12 @@ impl Default for TerminalView {
 }
 
 impl TerminalView {
-    pub fn show(&mut self, ui: &mut Ui, session: &Session) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &Session,
+        suggestion: Option<&str>,
+    ) -> Option<assistant::Action> {
         let font = FontId::monospace(15.0);
         let cell = ui.fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
@@ -40,6 +46,14 @@ impl TerminalView {
         };
         let rows = dimension(rect.height(), cell.y);
         let cols = dimension(rect.width(), cell.x);
+        // Float above the final input row without resizing the PTY or its scrollback.
+        let last_row = rect.top() + f32::from(rows.get() - 1) * cell.y;
+        let strip = suggestion.map(|_| {
+            Align2::RIGHT_BOTTOM.align_size_within_rect(
+                egui::vec2(rect.width().min(560.), 34.),
+                rect.with_max_y(last_row),
+            )
+        });
         if self.size != (rows.get(), cols.get()) {
             self.size = (rows.get(), cols.get());
             self.selection = None;
@@ -62,6 +76,7 @@ impl TerminalView {
                 consume_middle_click_paste(
                     &mut input.events,
                     rect,
+                    strip,
                     modes.bracketed_paste,
                     |bytes| {
                         let _ = self.send_input(session, bytes);
@@ -131,6 +146,9 @@ impl TerminalView {
             };
             painter.rect_stroke(cursor, 0, (1.0, color), egui::StrokeKind::Inside);
         }
+        suggestion
+            .zip(strip)
+            .and_then(|(command, area)| suggestion_strip(ui, area, command, modes.bracketed_paste))
     }
 
     fn handle_pointer(&mut self, ui: &Ui, response: &Response, cell: Vec2, session: &Session) {
@@ -256,6 +274,36 @@ impl TerminalView {
     }
 }
 
+fn suggestion_strip(
+    ui: &mut Ui,
+    rect: Rect,
+    command: &str,
+    bracketed: bool,
+) -> Option<assistant::Action> {
+    let mut strip = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("command-suggestion")
+            .max_rect(rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center))
+            .sense(Sense::click_and_drag()),
+    );
+    egui::Frame::new()
+        .fill(theme::SURFACE)
+        .stroke((1., theme::BORDER))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(&mut strip, |ui| {
+            ui.set_min_size(ui.available_size());
+            let action = assistant::command_buttons(ui, command, bracketed);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(command).monospace()).truncate())
+                    .on_hover_text(command);
+            });
+            action
+        })
+        .inner
+}
+
 pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
@@ -267,6 +315,7 @@ pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
 fn consume_middle_click_paste(
     events: &mut Vec<Event>,
     rect: Rect,
+    strip: Option<Rect>,
     bracketed: bool,
     mut send: impl FnMut(Vec<u8>),
 ) -> bool {
@@ -274,6 +323,7 @@ fn consume_middle_click_paste(
     events.retain(|event| {
         if let Event::MiddleClickPaste { pos, text } = event
             && rect.contains(*pos)
+            && !strip.is_some_and(|strip| strip.contains(*pos))
         {
             send(paste(text, bracketed));
             false
@@ -397,6 +447,8 @@ mod tests {
             text: text.into(),
         };
         let outside = middle_click(egui::pos2(90., 12.));
+        let strip = Rect::from_min_size(egui::pos2(40., 16.), egui::vec2(40., 8.));
+        let over_strip = middle_click(strip.center());
         for bracketed_paste in [false, true] {
             let modes = InputModes {
                 application_cursor: false,
@@ -408,6 +460,7 @@ mod tests {
             };
             let mut events = vec![
                 outside.clone(),
+                over_strip.clone(),
                 middle_click(rect.center()),
                 clipboard.clone(),
             ];
@@ -415,11 +468,15 @@ mod tests {
             assert!(consume_middle_click_paste(
                 &mut events,
                 rect,
+                Some(strip),
                 bracketed_paste,
                 |bytes| sent.push(bytes)
             ));
             assert_eq!(sent, [expected]);
-            assert_eq!(events, [outside.clone(), clipboard.clone()]);
+            assert_eq!(
+                events,
+                [outside.clone(), over_strip.clone(), clipboard.clone()]
+            );
         }
     }
 

@@ -1,9 +1,13 @@
-use crate::{config::Config, protocol::Backend, theme};
-use eframe::egui::{self, Button, Color32, Label, RichText, Ui};
+use crate::{config::Config, theme};
+use eframe::egui::{self, Button, Color32, Frame, Label, RichText, Ui};
+use std::ops::Range;
+
+const ERROR: Color32 = Color32::from_rgb(255, 156, 142);
 
 #[derive(Default)]
 pub struct Assistant {
     pub prompt: String,
+    focus_prompt: bool,
     history: Vec<Turn>,
     current: Option<Turn>,
     pub canceling: bool,
@@ -16,23 +20,50 @@ struct Turn {
     profile: String,
     reply: String,
     error: Option<String>,
-    command: Option<String>,
+    command: Option<ProposedCommand>,
+}
+
+struct ProposedCommand {
+    text: String,
+    block: Range<usize>,
 }
 
 impl Turn {
     fn show(&self, ui: &mut Ui) {
-        ui.label(RichText::new(&self.question).strong());
+        ui.add(Label::new(RichText::new(&self.question).strong()).wrap());
         ui.label(RichText::new(&self.profile).small().color(theme::ACCENT));
-        if !self.reply.is_empty() {
-            ui.add_space(6.);
-            ui.add(egui::Label::new(&self.reply).wrap().selectable(true));
+        let prose = |ui: &mut Ui, text: &str| {
+            let text = text.trim_matches(['\r', '\n']);
+            if !text.is_empty() {
+                ui.add(Label::new(text).wrap().selectable(true));
+            }
+        };
+        if let Some(command) = &self.command {
+            prose(ui, &self.reply[..command.block.start]);
+            Frame::new()
+                .fill(theme::CHROME)
+                .stroke((1., theme::BORDER))
+                .corner_radius(5)
+                .inner_margin(8)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Proposed command")
+                            .small()
+                            .color(theme::ACCENT),
+                    );
+                    ui.add(
+                        Label::new(RichText::new(&command.text).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+            prose(ui, &self.reply[command.block.end..]);
+        } else {
+            prose(ui, &self.reply);
         }
         if let Some(err) = &self.error {
-            ui.colored_label(Color32::from_rgb(255, 156, 142), err);
-        }
-        if let Some(command) = &self.command {
-            ui.label("Proposed command");
-            ui.monospace(command);
+            ui.colored_label(ERROR, err);
         }
     }
 }
@@ -41,6 +72,7 @@ pub enum Action {
     Ask,
     Cancel,
     Settings,
+    Discuss(usize),
     Run,
     Insert,
 }
@@ -74,7 +106,32 @@ impl Assistant {
     }
 
     pub fn latest_command(&self) -> Option<&str> {
-        self.history.last()?.command.as_deref()
+        Some(&self.history.last()?.command.as_ref()?.text)
+    }
+
+    pub fn terminal_suggestion(&self) -> Option<&str> {
+        if self.current.is_some() {
+            None
+        } else {
+            self.latest_command()
+        }
+    }
+
+    pub fn discuss(&mut self, index: usize) {
+        let Some(turn) = self.history.get(index) else {
+            return;
+        };
+        self.prompt = if let Some(command) = &turn.command {
+            format!("What does this command do?\n\n{}", command.text)
+        } else if let Some(error) = &turn.error {
+            format!("What should I try after this error?\n\n{error}")
+        } else {
+            format!(
+                "Can you explain your reply to “{}” in more detail?\n\n{}",
+                turn.question, turn.reply
+            )
+        };
+        self.focus_prompt = true;
     }
 
     pub fn show(&mut self, ui: &mut Ui, config: &mut Config, bracketed: bool) -> Option<Action> {
@@ -106,21 +163,6 @@ impl Assistant {
                     ui.selectable_value(&mut config.active, p.name.clone(), &p.name);
                 }
             });
-        if let Some(profile) = config.profiles.iter().find(|p| p.name == config.active) {
-            let detail = match &profile.backend {
-                Backend::Cli(cli) => &cli.command,
-                Backend::GenAi(g) => &g.model,
-            };
-            ui.add(
-                Label::new(
-                    RichText::new(detail)
-                        .small()
-                        .family(egui::FontFamily::Monospace)
-                        .color(theme::MUTED),
-                )
-                .truncate(),
-            );
-        }
         ui.separator();
 
         egui::Panel::bottom("composer")
@@ -148,6 +190,9 @@ impl Assistant {
                         )
                     })
                     .inner;
+                if std::mem::take(&mut self.focus_prompt) {
+                    edit.request_focus();
+                }
                 let submit = ui.is_enabled()
                     && edit.has_focus()
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
@@ -175,38 +220,52 @@ impl Assistant {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for (index, turn) in self.history.iter().chain(&self.current).enumerate() {
-                    if index > 0 {
-                        ui.separator();
-                    }
-                    turn.show(ui);
-                    if index + 1 == self.history.len()
-                        && let Some(command) = &turn.command
-                    {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(action_button("Run"))
-                                .clicked_by(egui::PointerButton::Primary)
-                            {
-                                action = Some(Action::Run);
-                            }
-                            let can_insert = !command.contains('\n') || bracketed;
-                            if ui
-                                .add_enabled(can_insert, action_button("Insert"))
-                                .on_disabled_hover_text(
-                                    "Enable bracketed paste to insert multiple lines for editing",
-                                )
-                                .clicked_by(egui::PointerButton::Primary)
-                            {
-                                action = Some(Action::Insert);
+                    Frame::new()
+                        .fill(theme::SURFACE)
+                        .stroke((1., theme::BORDER))
+                        .corner_radius(8)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            turn.show(ui);
+                            if index < self.history.len() {
+                                ui.horizontal_wrapped(|ui| {
+                                    if index + 1 == self.history.len()
+                                        && let Some(command) = &turn.command
+                                        && let Some(clicked) =
+                                            command_buttons(ui, &command.text, bracketed)
+                                    {
+                                        action = Some(clicked);
+                                    }
+                                    if ui.add(action_button("Discuss")).clicked() {
+                                        action = Some(Action::Discuss(index));
+                                    }
+                                });
                             }
                         });
-                    }
                 }
                 if let Some(notice) = &self.notice {
-                    ui.colored_label(Color32::from_rgb(255, 156, 142), notice);
+                    ui.colored_label(ERROR, notice);
                 }
             });
         action
+    }
+}
+
+pub(super) fn command_buttons(ui: &mut Ui, command: &str, bracketed: bool) -> Option<Action> {
+    let run = ui.add(action_button("Run").fill(theme::ACCENT_FILL));
+    let insert = ui
+        .add_enabled(
+            !command.contains('\n') || bracketed,
+            action_button("Insert"),
+        )
+        .on_disabled_hover_text("Enable bracketed paste to insert multiple lines for editing");
+    if run.clicked_by(egui::PointerButton::Primary) {
+        Some(Action::Run)
+    } else if insert.clicked_by(egui::PointerButton::Primary) {
+        Some(Action::Insert)
+    } else {
+        None
     }
 }
 
@@ -231,22 +290,28 @@ fn settings_button(ui: &mut Ui) -> egui::Response {
 }
 
 // Offer only a complete fenced block. Preserve shell quoting, indentation and line breaks.
-pub fn first_command(reply: &str) -> Option<String> {
-    let mut lines = reply.lines();
-    let opening = lines
-        .find(|line| line.trim_start().starts_with("```"))?
-        .trim_start();
+fn first_command(reply: &str) -> Option<ProposedCommand> {
+    let mut offset = 0;
+    let mut lines = reply.split_inclusive('\n').map(|line| {
+        let start = offset;
+        offset += line.len();
+        (start, line)
+    });
+    let (start, opening) = lines.find(|(_, line)| line.trim_start().starts_with("```"))?;
+    let body_start = start + opening.len();
+    let opening = opening.trim_start();
     let fence = &opening[..opening.bytes().take_while(|&b| b == b'`').count()];
-    let mut body = Vec::new();
-    for line in lines {
+    for (pos, line) in lines {
         let marker = line.trim();
         if marker.len() >= fence.len() && marker.bytes().all(|b| b == b'`') {
-            let cmd = body.join("\n");
-            let cmd = cmd.trim_matches('\n');
+            let body = reply[body_start..pos].replace("\r\n", "\n");
+            let cmd = body.trim_matches('\n');
             return (!cmd.trim().is_empty() && cmd.chars().all(|c| !c.is_control() || c == '\n'))
-                .then(|| cmd.to_owned());
+                .then(|| ProposedCommand {
+                    text: cmd.to_owned(),
+                    block: start..pos + line.len(),
+                });
         }
-        body.push(line);
     }
     None
 }
@@ -261,9 +326,11 @@ mod tests {
         assistant.start("first".into(), "local".into());
         assistant.push_token("```sh\npwd\n```");
         assistant.finish(None);
+        assert_eq!(assistant.terminal_suggestion(), Some("pwd"));
         assistant.start("second".into(), "codex".into());
         assistant.push_token("partial");
         assert_eq!(assistant.latest_command(), Some("pwd"));
+        assert_eq!(assistant.terminal_suggestion(), None);
         assistant.canceling = true;
         assistant.finish(None);
         assert_eq!(assistant.latest_command(), None);
@@ -273,7 +340,7 @@ mod tests {
         assert_eq!(assistant.history.len(), 3);
         assert_eq!(assistant.history[0].question, "first");
         assert_eq!(assistant.history[0].profile, "local");
-        assert_eq!(assistant.history[0].command.as_deref(), Some("pwd"));
+        assert_eq!(assistant.history[0].command.as_ref().unwrap().text, "pwd");
         assert_eq!(assistant.history[1].reply, "partial");
         assert_eq!(assistant.history[1].error.as_deref(), Some("Canceled"));
         assert_eq!(assistant.history[2].error.as_deref(), Some("offline"));
@@ -282,13 +349,13 @@ mod tests {
 
     #[test]
     fn extracts_only_the_first_complete_fenced_command() {
-        let reply = "First:\n```sh\nprintf '%s' 'two words'\n```\nOr:\n```\npwd\n```";
-        assert_eq!(
-            first_command(reply).as_deref(),
-            Some("printf '%s' 'two words'")
-        );
-        assert_eq!(first_command("plain text"), None);
-        assert_eq!(first_command("```bash\npwd"), None);
-        assert_eq!(first_command("```sh\nx\x1b[201~\n```"), None);
+        let reply = "First:\r\n```sh\r\nprintf '%s' 'two words'\r\n```\r\nOr:\n```\npwd\n```";
+        let command = first_command(reply).unwrap();
+        assert_eq!(command.text, "printf '%s' 'two words'");
+        assert_eq!(&reply[..command.block.start], "First:\r\n");
+        assert_eq!(&reply[command.block.end..], "Or:\n```\npwd\n```");
+        assert!(first_command("plain text").is_none());
+        assert!(first_command("```bash\npwd").is_none());
+        assert!(first_command("```sh\nx\x1b[201~\n```").is_none());
     }
 }
