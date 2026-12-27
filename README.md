@@ -45,14 +45,15 @@ On first launch, ai-term creates the `local-ollama` profile with the model `qwen
 ollama pull qwen2.5-coder:7b
 ```
 
-Open the gear in the assistant and click **Test connection** to try a short chat request. **Refresh local models** lists the models installed in Ollama.
+Open the gear in the assistant and click **Test connection** to try a short chat request. Once the check finishes, the footer shows its measured time (for example, `Last check: Connected in 12 ms`) or the error it returned. Each profile shows its own latest check for this session. **Refresh local models** lists the models installed in Ollama and leaves the last check unchanged.
 
 ## Using the terminal
 
 - Open an independent shell tab with **+** or **Ctrl+Shift+T**. Click **×** to close a tab or press **Ctrl+Shift+W** to close the active one. **Ctrl+PageDown** and **Ctrl+PageUp** cycle forward and backward. Closing the last tab opens a fresh shell.
 - Tabs show the shell name. On Unix, an idle tab also shows the PTY name when available, for example `bash: pts/1`. On Linux, an observed foreground command takes its place, for example `bash: cargo`.
 - On Linux, new tabs open in the active shell’s working directory when ai-term can read it from `/proc`. Otherwise they open in ai-term’s own working directory. The observed directory appears in a breadcrumb above the terminal grid and is included with **Send** and **Suggest**.
-- On Linux, the breadcrumb also shows the Git branch (or the seven-character commit hash for a detached HEAD) and the foreground command when ai-term observes them. The footer shows the PTY, shell, and grid size.
+- On Linux, the Git breadcrumb shows the branch or the seven-character commit hash for a detached HEAD. A background Git status check adds `[!]` when it finds changes, including untracked files. A clean worktree or an unavailable check leaves the mark hidden.
+- While Linux reports a foreground job, the breadcrumb shows its process name, for example `fg: sleep`. The chip disappears when the shell is idle. The footer shows the PTY, shell, and grid size.
 - Scroll the wheel over the terminal to review up to 2,000 lines of output. **Shift+PageUp** and **Shift+PageDown** move one screen at a time. Typing or pasting returns to the live screen. Full-screen programs such as vim keep their own scrolling controls.
 - Drag across cells to select text. **Ctrl+Shift+C** or **Ctrl+C** copies the selection. With the selection cleared, **Ctrl+C** interrupts the foreground program. Click the terminal to clear the selection.
 - Paste with **Ctrl+Shift+V**. On Linux, finishing a drag puts the selected text on the PRIMARY selection. Middle-click in the terminal to paste PRIMARY. On macOS, **Cmd+C** and **Cmd+V** also copy and paste.

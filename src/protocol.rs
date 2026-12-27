@@ -28,7 +28,10 @@ pub enum AiEvent {
     Token(String),
     Done,
     Error(String),
-    ConnectionResult(Result<String, String>),
+    ConnectionResult {
+        profile: ProviderProfile,
+        result: Result<String, String>,
+    },
     OllamaModels(Result<Vec<String>, String>),
 }
 

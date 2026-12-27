@@ -10,12 +10,14 @@ use crate::ui::{
 };
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{self, Align, Button, Frame, Label, Layout, Margin, RichText, Ui};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 
 const SUGGEST_QUESTION: &str = "What is the next useful step based on the live terminal screen? Give a short explanation and one shell command in a fenced code block.";
 
 pub struct App {
+    runtime: Handle,
     tabs: Tabs,
     ai: UnboundedSender<AiCommand>,
     events: Receiver<AiEvent>,
@@ -30,6 +32,7 @@ pub struct App {
     configs: Receiver<Result<Config, String>>,
     settings: Option<Settings>,
     diagnostic_busy: bool,
+    connection_checks: HashMap<String, (Backend, String)>,
 }
 
 impl App {
@@ -49,6 +52,7 @@ impl App {
             }
         });
         Self {
+            runtime,
             tabs,
             ai,
             events,
@@ -62,6 +66,7 @@ impl App {
             configs,
             settings: None,
             diagnostic_busy: false,
+            connection_checks: HashMap::new(),
         }
     }
 
@@ -250,7 +255,12 @@ impl App {
             AiEvent::Token(text) => self.assistant.push_token(&text),
             AiEvent::Done => self.finish_request(None),
             AiEvent::Error(error) => self.finish_request(Some(error)),
-            AiEvent::ConnectionResult(result) => self.diagnostic_result(result),
+            AiEvent::ConnectionResult { profile, result } => {
+                let message = result.unwrap_or_else(|e| e);
+                self.connection_checks
+                    .insert(profile.name, (profile.backend, message.clone()));
+                self.finish_diagnostic(message);
+            }
             AiEvent::OllamaModels(result) => {
                 let message = result.map(|names| {
                     let count = names.len();
@@ -259,17 +269,27 @@ impl App {
                     }
                     format!("{count} installed models")
                 });
-                self.diagnostic_result(message);
+                self.finish_diagnostic(message.unwrap_or_else(|e| e));
             }
         }
     }
 
-    fn diagnostic_result(&mut self, result: Result<String, String>) {
+    fn finish_diagnostic(&mut self, message: String) {
         self.diagnostic_busy = false;
         if let Some(s) = self.settings.as_mut().filter(|s| s.waiting) {
             s.waiting = false;
-            s.message = result.unwrap_or_else(|e| e);
+            s.message = message;
         }
+    }
+
+    fn last_connection_check(&self) -> Option<&str> {
+        let (tested_backend, message) = self.connection_checks.get(&self.config.active)?;
+        // Settings can test an edited draft before it becomes the active configuration.
+        self.config
+            .profiles
+            .iter()
+            .any(|p| p.name == self.config.active && &p.backend == tested_backend)
+            .then_some(message.as_str())
     }
 
     fn open_tab(&mut self, ctx: &egui::Context) {
@@ -426,6 +446,9 @@ impl App {
         if let Some(duration) = self.last_request_duration {
             fields.push(format!("Last request: {}", format_duration(duration)));
         }
+        if let Some(message) = self.last_connection_check() {
+            fields.push(format!("Last check: {message}"));
+        }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let status = ui.add(
                 Label::new(
@@ -442,18 +465,26 @@ impl App {
     }
 }
 
-fn breadcrumb(ui: &mut Ui, session: &pty::Session) {
-    let chips = [
+fn breadcrumb_chips(session: &pty::Session) -> [Option<(String, egui::Color32)>; 3] {
+    [
         session.cwd.as_ref().map(|cwd| (cwd.clone(), theme::CWD)),
-        session
-            .branch
-            .as_ref()
-            .map(|branch| (format!("git: {branch}"), theme::BRANCH)),
+        session.branch.as_ref().map(|branch| {
+            let mark = if session.git_dirty() == Some(true) {
+                " [!]"
+            } else {
+                ""
+            };
+            (format!("git: {branch}{mark}"), theme::BRANCH)
+        }),
         session
             .foreground
             .as_ref()
             .map(|name| (format!("fg: {name}"), theme::FOREGROUND)),
-    ];
+    ]
+}
+
+fn breadcrumb(ui: &mut Ui, session: &pty::Session) {
+    let chips = breadcrumb_chips(session);
     let count = chips.iter().flatten().count();
     if count == 0 {
         return;
@@ -539,7 +570,7 @@ fn take_shortcuts(events: &mut Vec<egui::Event>) -> Vec<Shortcut> {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         for tab in &mut self.tabs.entries {
-            tab.session.poll();
+            tab.session.poll(&self.runtime, ctx);
         }
         while let Ok(result) = self.configs.try_recv() {
             self.loading = false;
@@ -693,7 +724,16 @@ mod tests {
     ) {
         let (input, shell) = crossbeam_channel::unbounded();
         let (ai, chat) = tokio::sync::mpsc::unbounded_channel();
+        static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+            std::sync::LazyLock::new(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+            });
         let app = App {
+            runtime: RUNTIME.handle().clone(),
             tabs: Tabs::new(pty::Session::new(
                 "bash".into(),
                 input,
@@ -711,8 +751,60 @@ mod tests {
             configs: crossbeam_channel::never(),
             settings: None,
             diagnostic_busy: false,
+            connection_checks: HashMap::new(),
         };
         (app, shell, chat)
+    }
+
+    #[test]
+    fn foreground_chip_uses_the_observed_name_and_disappears_when_idle() {
+        let (mut app, _shell, _chat) = test_app();
+        let session = &mut app.tabs.active_mut().session;
+        assert!(breadcrumb_chips(session)[2].is_none());
+        for observed in ["cargo", "sleep"] {
+            session.foreground = Some(observed.into());
+            assert_eq!(
+                breadcrumb_chips(session)[2],
+                Some((format!("fg: {observed}"), theme::FOREGROUND))
+            );
+        }
+        session.foreground = None;
+        assert!(breadcrumb_chips(session)[2].is_none());
+    }
+
+    #[test]
+    fn last_check_follows_the_tested_profile_and_ignores_model_lists() {
+        let (mut app, _shell, mut chat) = test_app();
+        let tested = app.config.profiles[0].clone();
+        let mut other = tested.clone();
+        other.name = "other".into();
+        app.config.profiles.push(other.clone());
+        app.handle_event(AiEvent::OllamaModels(Ok(vec!["local-model".into()])));
+        assert_eq!(app.last_connection_check(), None);
+
+        app.settings_action(settings::Action::Diagnostic(AiCommand::TestConnection(
+            tested.clone(),
+        )));
+        let AiCommand::TestConnection(profile) = chat.try_recv().unwrap() else {
+            panic!("expected a connection test")
+        };
+        assert_eq!(app.last_connection_check(), None);
+        app.config.active = other.name.clone();
+        app.handle_event(AiEvent::ConnectionResult {
+            profile,
+            result: Ok("Connected in 12 ms".into()),
+        });
+        assert_eq!(app.last_connection_check(), None);
+        app.handle_event(AiEvent::ConnectionResult {
+            profile: other,
+            result: Err("Connection refused".into()),
+        });
+        app.handle_event(AiEvent::OllamaModels(Err("Model list failed".into())));
+        assert_eq!(app.last_connection_check(), Some("Connection refused"));
+        app.config.active = tested.name;
+        assert_eq!(app.last_connection_check(), Some("Connected in 12 ms"));
+        app.config.profiles[0].backend = Backend::Cli(Default::default());
+        assert_eq!(app.last_connection_check(), None);
     }
 
     #[test]

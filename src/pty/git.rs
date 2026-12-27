@@ -1,4 +1,63 @@
-use std::{fs, io::ErrorKind, path::Path};
+use eframe::egui;
+use std::{fs, io::ErrorKind, path::Path, process::Stdio, time::Duration};
+use tokio::{io, process::Command, runtime::Handle, sync::watch, time};
+
+pub(super) fn watch_dirty(
+    cwd: String,
+    runtime: &Handle,
+    ctx: egui::Context,
+) -> watch::Receiver<Option<bool>> {
+    let (observed, result) = watch::channel(None);
+    runtime.spawn(async move {
+        tokio::select! {
+            biased;
+            // Moving away, closing the tab or exiting the shell drops the receiver.
+            _ = observed.closed() => {}
+            () = async {
+                loop {
+                    let dirty = worktree_dirty(Path::new(&cwd)).await;
+                    if dirty != *observed.borrow() {
+                        observed.send_replace(dirty);
+                        ctx.request_repaint();
+                    }
+                    time::sleep(Duration::from_secs(2)).await;
+                }
+            } => {}
+        }
+    });
+    result
+}
+
+async fn worktree_dirty(cwd: &Path) -> Option<bool> {
+    time::timeout(Duration::from_secs(3), async {
+        let mut child = Command::new("git")
+            .args([
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+            ])
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        // Drain even large listings without retaining paths or filling the child's pipe.
+        let bytes = io::copy(child.stdout.as_mut()?, &mut io::sink())
+            .await
+            .ok()?;
+        child.wait().await.ok()?.success().then_some(bytes > 0)
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 pub(super) fn branch(cwd: &Path) -> Option<String> {
     if !cwd.is_dir() {
@@ -63,6 +122,7 @@ fn parse_head(head: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::time::SystemTime;
 
     #[test]
@@ -98,16 +158,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolves_directory_and_worktree_heads_from_nested_directories() {
+    fn temp_dir() -> PathBuf {
         let timestamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap();
-        let root = std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "ai-term-git-{}-{}",
             std::process::id(),
             timestamp.as_nanos()
         ));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn porcelain_distinguishes_clean_untracked_staged_and_failed_status() {
+        async fn next_status(observed: &mut watch::Receiver<Option<bool>>) -> Option<bool> {
+            time::timeout(Duration::from_secs(8), observed.changed())
+                .await
+                .expect("timed out waiting for git status")
+                .unwrap();
+            *observed.borrow()
+        }
+
+        let root = temp_dir();
+        let nested = root.join("subdir");
+        fs::create_dir(&nested).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .env_clear()
+                    .env("PATH", std::env::var_os("PATH").unwrap())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "status.showUntrackedFiles", "no"]);
+        assert_eq!(worktree_dirty(&nested).await, Some(false));
+        let file = root.join("new-file");
+        fs::write(&file, "change").unwrap();
+        assert_eq!(worktree_dirty(&nested).await, Some(true));
+        fs::remove_file(&file).unwrap();
+        assert_eq!(worktree_dirty(&nested).await, Some(false));
+        fs::write(&file, "to stage").unwrap();
+        git(&["add", "--", "new-file"]);
+        let mut observed = watch_dirty(
+            nested.to_str().unwrap().into(),
+            &Handle::current(),
+            egui::Context::default(),
+        );
+        assert_eq!(next_status(&mut observed).await, Some(true));
+        fs::write(root.join(".git/index"), "corrupt index").unwrap();
+        assert_eq!(next_status(&mut observed).await, None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolves_directory_and_worktree_heads_from_nested_directories() {
+        let root = temp_dir();
         let nested = root.join("worktree/subdir");
         fs::create_dir_all(&nested).unwrap();
         assert_eq!(branch(&nested), None);

@@ -10,6 +10,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use tokio::{runtime::Handle, sync::watch};
 
 pub struct Session {
     pub input: Sender<PtyInput>,
@@ -20,6 +21,7 @@ pub struct Session {
     pub foreground: Option<String>,
     pub cwd: Option<String>,
     pub branch: Option<String>,
+    git_status: Option<watch::Receiver<Option<bool>>>,
     pub status: String,
     events: Receiver<SessionEvent>,
 }
@@ -34,8 +36,7 @@ pub enum SessionEvent {
     #[cfg(target_os = "linux")]
     Location {
         cwd: Option<String>,
-        // An update can set or clear the branch, even if the cwd stayed the same.
-        branch_change: Option<Option<String>>,
+        branch: Option<String>,
     },
     Stopped(String),
 }
@@ -51,12 +52,17 @@ impl Session {
             foreground: None,
             cwd: None,
             branch: None,
+            git_status: None,
             status: "Starting shell…".into(),
             events,
         }
     }
 
-    pub fn poll(&mut self) {
+    pub fn git_dirty(&self) -> Option<bool> {
+        self.git_status.as_ref().and_then(|status| *status.borrow())
+    }
+
+    pub fn poll(&mut self, _runtime: &Handle, _ctx: &egui::Context) {
         for event in self.events.try_iter() {
             match event {
                 SessionEvent::Connected { pid, tty } => {
@@ -67,16 +73,19 @@ impl Session {
                 #[cfg(target_os = "linux")]
                 SessionEvent::Foreground(command) => self.foreground = command,
                 #[cfg(target_os = "linux")]
-                SessionEvent::Location { cwd, branch_change } => {
+                SessionEvent::Location { cwd, branch } => {
+                    self.git_status = cwd
+                        .as_ref()
+                        .filter(|_| branch.is_some())
+                        .map(|dir| git::watch_dirty(dir.clone(), _runtime, _ctx.clone()));
                     self.cwd = cwd;
-                    if let Some(branch) = branch_change {
-                        self.branch = branch;
-                    }
+                    self.branch = branch;
                 }
                 SessionEvent::Stopped(message) => {
                     self.foreground = None;
                     self.cwd = None;
                     self.branch = None;
+                    self.git_status = None;
                     self.status = message;
                 }
             }
@@ -187,13 +196,12 @@ fn run(
         let observed_branch = observed
             .as_deref()
             .and_then(|dir| git::branch(Path::new(dir)));
-        let branch_change = (observed_branch != branch).then(|| observed_branch.clone());
-        if observed != cwd || branch_change.is_some() {
+        if observed != cwd || observed_branch != branch {
             cwd = observed.clone();
             branch = observed_branch;
             notify(SessionEvent::Location {
                 cwd: observed.clone(),
-                branch_change,
+                branch: branch.clone(),
             });
         }
         observed
@@ -275,15 +283,15 @@ mod tests {
         }
     }
 
-    fn wait_for_cwd(session: &mut Session, expected: Option<&Path>) {
+    fn wait_for_cwd(session: &mut Session, expected: Option<&Path>, ctx: &egui::Context) {
         wait_for(|| {
-            session.poll();
+            session.poll(&Handle::current(), ctx);
             session.cwd.as_deref().map(Path::new) == expected
         });
     }
 
-    #[test]
-    fn observes_cd_and_refreshes_the_directory_when_opening_a_tab() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn observes_cd_and_refreshes_the_directory_when_opening_a_tab() {
         let timestamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap();
@@ -305,18 +313,18 @@ mod tests {
             let root = root.clone();
             move || Some(root)
         });
-        wait_for_cwd(&mut source, Some(&root));
+        wait_for_cwd(&mut source, Some(&root), &ctx);
         assert_eq!(source.branch.as_deref(), Some("main"));
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
         wait_for(|| {
-            source.poll();
+            source.poll(&Handle::current(), &ctx);
             source.branch.as_deref() == Some("topic")
         });
         source
             .input
             .send(PtyInput::Bytes(b"cd 'sub dir'\r".to_vec()))
             .unwrap();
-        wait_for_cwd(&mut source, Some(&subdir));
+        wait_for_cwd(&mut source, Some(&subdir), &ctx);
 
         // The shell has completed cd, but the GUI still has the previous observation.
         source
@@ -326,11 +334,11 @@ mod tests {
         let pid = source.shell_pid.unwrap();
         wait_for(|| shell_cwd(pid).as_deref() == root.to_str());
         let mut tab = source.start_tab(ctx.clone());
-        wait_for_cwd(&mut tab, Some(&root));
+        wait_for_cwd(&mut tab, Some(&root), &ctx);
         assert_eq!(tab.branch.as_deref(), Some("topic"));
         tab.input.send(PtyInput::Bytes(b"exit\r".to_vec())).unwrap();
         wait_for(|| {
-            tab.poll();
+            tab.poll(&Handle::current(), &ctx);
             tab.status.starts_with("Shell exited")
         });
         assert_eq!(tab.branch, None);
@@ -339,10 +347,10 @@ mod tests {
             .input
             .send(PtyInput::Bytes(b"cd bad-*\r".to_vec()))
             .unwrap();
-        wait_for_cwd(&mut source, None);
+        wait_for_cwd(&mut source, None, &ctx);
         assert_eq!(source.branch, None);
-        let mut fallback = source.start_tab(ctx);
-        wait_for_cwd(&mut fallback, Some(&std::env::current_dir().unwrap()));
+        let mut fallback = source.start_tab(ctx.clone());
+        wait_for_cwd(&mut fallback, Some(&std::env::current_dir().unwrap()), &ctx);
         std::fs::remove_dir_all(root).unwrap();
     }
 

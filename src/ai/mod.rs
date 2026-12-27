@@ -96,7 +96,7 @@ pub fn start(
                 AiCommand::TestConnection(profile) => {
                     tokio::spawn(async move {
                         let result = diagnostic(profile.backend.test()).await;
-                        output.send(AiEvent::ConnectionResult(result));
+                        output.send(AiEvent::ConnectionResult { profile, result });
                     });
                 }
                 AiCommand::FetchOllamaModels { base_url } => {
