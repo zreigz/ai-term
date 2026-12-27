@@ -281,6 +281,7 @@ impl App {
         let mut select = None;
         let mut close = None;
         egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
             for (index, tab) in self.tabs.entries.iter().enumerate() {
                 let active = index == self.tabs.active_index;
                 let label = tab.label();
@@ -302,9 +303,9 @@ impl App {
                             ne: 6,
                             ..Default::default()
                         })
-                        .inner_margin(Margin::symmetric(4, 0))
+                        .inner_margin(Margin::symmetric(2, 0))
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.;
+                            ui.spacing_mut().item_spacing.x = 1.;
                             let name = Button::new(RichText::new(&label).color(ink))
                                 .selected(active)
                                 .wrap_mode(egui::TextWrapMode::Extend)
@@ -323,12 +324,17 @@ impl App {
                             }
                         });
                 });
-                if active && tab.terminal.focus_next {
-                    buttons.response.scroll_to_me(None);
+                if active {
+                    let rect = buttons.response.rect;
+                    ui.painter()
+                        .hline(rect.x_range(), rect.bottom() - 1., (2., theme::ACCENT_AI));
+                    if tab.terminal.focus_next {
+                        buttons.response.scroll_to_me(None);
+                    }
                 }
             }
             if ui
-                .add(Button::new(RichText::new("+").size(17.)).min_size(egui::vec2(26., 26.)))
+                .add(Button::new(RichText::new("+").size(16.)).min_size(egui::vec2(24., 24.)))
                 .on_hover_text("New shell tab (Ctrl+Shift+T)")
                 .clicked()
             {
@@ -347,7 +353,7 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().button_padding = egui::vec2(6., 3.);
+        ui.spacing_mut().button_padding = egui::vec2(5., 2.);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !self.loading
                 && let Some(profile) = self
@@ -372,13 +378,18 @@ impl App {
                     .fill(theme::BG_CARD)
                     .stroke((1., theme::BORDER_SUBTLE))
                     .corner_radius(theme::BADGE_RADIUS)
-                    .inner_margin(Margin::symmetric(8, 3))
+                    .inner_margin(Margin::symmetric(7, 2))
                     .show(ui, |ui| {
                         ui.set_max_width(max_width);
                         ui.spacing_mut().item_spacing.x = 6.;
                         if let Some(duration) = self.last_request_duration {
-                            ui.label(RichText::new(format_duration(duration)).size(12.))
-                                .on_hover_text("Last request duration");
+                            ui.label(
+                                RichText::new(format!(
+                                    "Last request: {}",
+                                    format_duration(duration)
+                                ))
+                                .size(12.),
+                            );
                         }
                         ui.add(Label::new(RichText::new(&badge).size(12.)).truncate());
                         let (rect, _) =
@@ -408,21 +419,12 @@ impl App {
             (None, None) => {}
         }
         fields.push(format!("{cols}×{rows} cells"));
-        if let Some(command) = &session.foreground {
-            fields.push(command.clone());
-        }
         // Keep startup, exit and PTY errors visible without repeating the connection banner.
         if !session.status.ends_with(" • connected") {
             fields.push(session.status.clone());
         }
         if let Some(duration) = self.last_request_duration {
             fields.push(format!("Last request: {}", format_duration(duration)));
-        }
-        if let Some(cwd) = &session.cwd {
-            fields.push(format!("CWD: {cwd}"));
-        }
-        if let Some(branch) = &session.branch {
-            fields.push(format!("git: {branch}"));
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let status = ui.add(
@@ -438,6 +440,50 @@ impl App {
             }
         });
     }
+}
+
+fn breadcrumb(ui: &mut Ui, session: &pty::Session) {
+    let chips = [
+        session.cwd.as_ref().map(|cwd| (cwd.clone(), theme::CWD)),
+        session
+            .branch
+            .as_ref()
+            .map(|branch| (format!("git: {branch}"), theme::BRANCH)),
+        session
+            .foreground
+            .as_ref()
+            .map(|name| (format!("fg: {name}"), theme::FOREGROUND)),
+    ];
+    let count = chips.iter().flatten().count();
+    if count == 0 {
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        for (index, (text, fill)) in chips.into_iter().flatten().enumerate() {
+            // Leave room for later chips even if the directory or branch is very long.
+            let remaining = count - index - 1;
+            let share = ui.available_width() / (remaining + 1) as f32;
+            let reserved = remaining as f32 * (share.min(120.) + ui.spacing().item_spacing.x);
+            Frame::new()
+                .fill(fill)
+                .corner_radius(theme::BADGE_RADIUS)
+                .inner_margin(Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.set_max_width((ui.available_width() - reserved).max(0.));
+                    ui.add(
+                        Label::new(
+                            RichText::new(text)
+                                .monospace()
+                                .size(12.)
+                                .color(theme::BG_TERMINAL),
+                        )
+                        .truncate(),
+                    );
+                });
+        }
+    });
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -559,11 +605,11 @@ impl eframe::App for App {
         }
         egui::Panel::top("top-bar")
             .resizable(false)
-            .exact_size(34.)
+            .exact_size(30.)
             .frame(
                 Frame::new()
                     .fill(theme::BG_PANEL)
-                    .inner_margin(Margin::symmetric(12, 2)),
+                    .inner_margin(Margin::symmetric(8, 1)),
             )
             .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status")
@@ -609,8 +655,12 @@ impl eframe::App for App {
                     .assistant
                     .terminal_suggestion()
                     .filter(|_| self.settings.is_none());
+                breadcrumb(ui, &tab.session);
+                // Preserve keyboard focus when the breadcrumb appears or disappears.
+                let grid = egui::UiBuilder::new()
+                    .scope_id(ui.make_persistent_id(("terminal-grid", tab.id)));
                 let action = ui
-                    .push_id(tab.id, |ui| {
+                    .scope_builder(grid, |ui| {
                         tab.terminal.show(ui, &tab.session, suggestion, error_offer)
                     })
                     .inner;

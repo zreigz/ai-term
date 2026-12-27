@@ -283,7 +283,7 @@ impl Assistant {
         ui.separator();
 
         egui::Panel::bottom("composer")
-            .default_size(112.)
+            .default_size(88.)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
@@ -293,6 +293,7 @@ impl Assistant {
                     .inner_margin(8),
             )
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
                 let edit = egui::ScrollArea::vertical()
                     .id_salt("prompt")
                     .max_height(ui.text_style_height(&egui::TextStyle::Body) * 3. + 8.)
@@ -305,7 +306,7 @@ impl Assistant {
                         ui.add(
                             egui::TextEdit::multiline(&mut self.prompt)
                                 .id(id)
-                                .desired_rows(3)
+                                .desired_rows(2)
                                 .desired_width(f32::INFINITY)
                                 .margin(4)
                                 .hint_text("Ask AI about this session (Ctrl+K)..."),

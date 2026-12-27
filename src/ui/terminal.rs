@@ -39,6 +39,7 @@ impl TerminalView {
         let cell = ui.fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = response.rect;
+        ui.shrink_clip_rect(rect);
         let dimension = |points: f32, unit: f32| {
             NonZeroU16::new((points / unit) as u16).unwrap_or(NonZeroU16::MIN)
         };
@@ -60,7 +61,7 @@ impl TerminalView {
             if s.kind == assistant::TurnKind::Suggest && s.explanation.is_some() {
                 height += ui.text_style_height(&TextStyle::Body) + 4.;
             }
-            anchored(480., height, last_row)
+            anchored(rect.width(), height, last_row)
         });
         if self.size != (rows.get(), cols.get()) {
             self.size = (rows.get(), cols.get());
