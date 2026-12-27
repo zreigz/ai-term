@@ -2,7 +2,7 @@
 
 ai-term is a desktop terminal with an AI assistant beside your shell. Click the terminal to type, or ask the assistant about shell output. **Send** shares your question and the live terminal screen with the selected provider, even while you are viewing scrollback. The shell works even when the provider is offline.
 
-![ai-term window with a shell tab, status bar, and AI assistant](docs/screenshot.png)
+![ai-term window with a PTY tab, status bar showing cwd and git branch, and AI assistant](docs/screenshot.png)
 
 ## Download and run
 
